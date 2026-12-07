@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --forest-950: #062118;
+    --forest-900: #0b3b2b;
+    --forest-800: #124d39;
+    --gold-500: #c6973f;
+    --gold-600: #a67c2e;
+    --ivory-50: #faf9f6;
+    --charcoal-900: #1a1f1d;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: 'Tajawal', 'Cairo', system-ui, -apple-system, sans-serif;
+    background-color: #faf9f6;
+    color: #1a1f1d;
+    margin: 0;
+  }
+
+  html[dir='ltr'] body {
+    font-family: 'Cairo', 'Tajawal', system-ui, -apple-system, sans-serif;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Cairo', 'Tajawal', serif;
+    text-wrap: balance;
+  }
+
+  html[dir='ltr'] .font-display-latin {
+    font-family: 'Playfair Display', 'Cairo', Georgia, serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.zellige-grid-bg {
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(198, 151, 63, 0.14) 1px, transparent 0);
+  background-size: 24px 24px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

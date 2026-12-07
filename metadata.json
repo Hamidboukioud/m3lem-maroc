@@ -1,0 +1,6 @@
+{
+  "name": "M3ALLEM MAROC — معلم المغرب",
+  "description": "منصة مغربية احترافية للبحث عن أمهر الحرفيين والصناع التقليديين والتقنيين عبر جميع جهات المملكة المغربية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
