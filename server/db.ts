@@ -1,15 +1,21 @@
-import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { HomepageSettings } from '../src/types/marketplace.ts';
+import type {
+  Artisan,
+  City,
+  FeaturedReview,
+  HomepageSettings,
+  Plan,
+  PlanCode,
+  Profession,
+  Region,
+  Review,
+} from '../src/types/marketplace.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STORE_PATH = path.join(DATA_DIR, 'm3allem-store.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-
-export const db = new Database(path.join(DATA_DIR, 'm3allem.db'));
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
 
 export const DEFAULT_HOMEPAGE_SETTINGS: HomepageSettings = {
   hero_title_ar: 'قلب على معلمك، وخدمتك تلقاها.',
@@ -19,9 +25,9 @@ export const DEFAULT_HOMEPAGE_SETTINGS: HomepageSettings = {
   hero_subtitle_fr:
     'La plateforme marocaine de référence pour contacter directement les meilleurs artisans et techniciens dans toutes les villes des 12 régions du Royaume.',
   announcement_ar:
-    '20 حرفة مغربية · أكثر من 75 مدينة عبر كافة جهات المملكة · تواصل مباشر مع أمهر المعلمين.',
+    '20 حرفة مغربية · أكثر من 80 مدينة عبر كافة جهات المملكة · تواصل مباشر مع أمهر المعلمين.',
   announcement_fr:
-    '20 métiers marocains · Plus de 75 villes du Royaume · Contact direct avec les meilleurs artisans.',
+    '20 métiers marocains · Plus de 80 villes du Royaume · Contact direct avec les meilleurs artisans.',
   hero_image_url: '/src/assets/images/hero_moroccan_craftsman_1796635337515.jpg',
   promo_banner_url: '/src/assets/images/banner_riad_renovation_1796635339632.jpg',
   bank_name: 'CIH Bank / التجاري وفا بنك',
@@ -135,7 +141,7 @@ const REAL_CRAFT_PHOTOS: Record<string, string[]> = {
   ],
 };
 
-const ALL_28_CRAFT_PHOTOS = [
+export const ALL_28_CRAFT_PHOTOS = [
   '/src/assets/images/mason_morocco_portrait_1796638450391.jpg',
   '/src/assets/images/aluminum_tech_morocco_1796638451143.jpg',
   '/src/assets/images/plumber_morocco_man_1796638451917.jpg',
@@ -166,398 +172,221 @@ const ALL_28_CRAFT_PHOTOS = [
   '/src/assets/images/hero_moroccan_craftsman_1796635337515.jpg',
 ];
 
+export interface StoredUser {
+  id: string;
+  username: string | null;
+  email: string;
+  password_hash: string;
+  full_name: string;
+  phone: string;
+  role: 'artisan' | 'admin';
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredAdminCredentials {
+  username: string;
+  password_hash: string;
+  claimed_at: string;
+}
+
+export interface StoredArtisan {
+  id: string;
+  user_id: string | null;
+  full_name: string;
+  profession_id: number;
+  region_id: number;
+  city_id: number;
+  neighborhood: string;
+  phone: string;
+  whatsapp: string;
+  service_description_ar: string;
+  service_description_fr: string;
+  years_experience: number;
+  photos: string[];
+  approval_status: 'pending' | 'approved' | 'rejected';
+  rejection_reason: string;
+  is_demo: boolean;
+  admin_rank_boost: number;
+  rating_avg: number;
+  reviews_count: number;
+  profile_views: number;
+  contact_clicks: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredSubscription {
+  id: string;
+  artisan_id: string;
+  plan_id: number;
+  status: 'pending' | 'active' | 'expired' | 'suspended';
+  starts_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredPayment {
+  id: string;
+  artisan_id: string;
+  subscription_id: string | null;
+  plan_id: number;
+  amount_mad: number;
+  payment_method: string;
+  reference_code: string;
+  proof_image_url: string;
+  payment_status: 'pending' | 'approved' | 'rejected';
+  admin_note: string;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredReport {
+  id: string;
+  artisan_id: string;
+  reporter_name: string;
+  reporter_contact: string;
+  reason: string;
+  details: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  admin_note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredContactMessage {
+  id: string;
+  full_name: string;
+  email_or_phone: string;
+  subject: string;
+  message: string;
+  created_at: string;
+}
+
+export interface StoreData {
+  users: StoredUser[];
+  adminCredentials: StoredAdminCredentials | null;
+  regions: Region[];
+  cities: City[];
+  professions: Profession[];
+  plans: Plan[];
+  artisans: StoredArtisan[];
+  subscriptions: StoredSubscription[];
+  payments: StoredPayment[];
+  reviews: Review[];
+  reports: StoredReport[];
+  settings: HomepageSettings;
+  contactMessages: StoredContactMessage[];
+  nextCityId: number;
+  nextProfessionId: number;
+}
+
+function createEmptyStore(): StoreData {
+  return {
+    users: [],
+    adminCredentials: null,
+    regions: [],
+    cities: [],
+    professions: [],
+    plans: [],
+    artisans: [],
+    subscriptions: [],
+    payments: [],
+    reviews: [],
+    reports: [],
+    settings: { ...DEFAULT_HOMEPAGE_SETTINGS },
+    contactMessages: [],
+    nextCityId: 1,
+    nextProfessionId: 1,
+  };
+}
+
+export let store: StoreData = createEmptyStore();
+
+export function saveStore(): void {
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store), 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
+}
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function addMonthsIso(months: number, fromDate = new Date()): string {
+  const d = new Date(fromDate.getTime());
+  d.setMonth(d.getMonth() + months);
+  return d.toISOString();
+}
+
 export function initDatabase(): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT UNIQUE,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      full_name TEXT NOT NULL,
-      phone TEXT DEFAULT '',
-      role TEXT NOT NULL DEFAULT 'artisan' CHECK (role IN ('artisan', 'admin')),
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS admin_credentials (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      claimed_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS regions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug TEXT UNIQUE NOT NULL,
-      name_ar TEXT NOT NULL,
-      name_fr TEXT NOT NULL,
-      display_order INTEGER NOT NULL DEFAULT 0,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS cities (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      region_id INTEGER NOT NULL REFERENCES regions(id) ON DELETE RESTRICT,
-      slug TEXT UNIQUE NOT NULL,
-      name_ar TEXT NOT NULL,
-      name_fr TEXT NOT NULL,
-      is_featured INTEGER NOT NULL DEFAULT 0,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS professions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug TEXT UNIQUE NOT NULL,
-      name_ar TEXT NOT NULL,
-      name_fr TEXT NOT NULL,
-      description_ar TEXT DEFAULT '',
-      description_fr TEXT DEFAULT '',
-      icon_key TEXT NOT NULL DEFAULT 'wrench',
-      display_order INTEGER NOT NULL DEFAULT 0,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS plans (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      code TEXT UNIQUE NOT NULL CHECK (code IN ('BRONZE', 'SILVER', 'GOLD')),
-      name_ar TEXT NOT NULL,
-      name_fr TEXT NOT NULL,
-      price_mad REAL NOT NULL,
-      duration_months INTEGER NOT NULL,
-      priority_weight INTEGER NOT NULL DEFAULT 1,
-      features_ar TEXT NOT NULL DEFAULT '[]',
-      features_fr TEXT NOT NULL DEFAULT '[]',
-      is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS artisans (
-      id TEXT PRIMARY KEY,
-      user_id TEXT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-      full_name TEXT NOT NULL,
-      profession_id INTEGER NOT NULL REFERENCES professions(id) ON DELETE RESTRICT,
-      region_id INTEGER NOT NULL REFERENCES regions(id) ON DELETE RESTRICT,
-      city_id INTEGER NOT NULL REFERENCES cities(id) ON DELETE RESTRICT,
-      neighborhood TEXT DEFAULT '',
-      phone TEXT NOT NULL,
-      whatsapp TEXT NOT NULL,
-      service_description_ar TEXT NOT NULL,
-      service_description_fr TEXT DEFAULT '',
-      years_experience INTEGER NOT NULL DEFAULT 1,
-      photos TEXT NOT NULL DEFAULT '[]',
-      approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
-      rejection_reason TEXT DEFAULT '',
-      is_demo INTEGER NOT NULL DEFAULT 0,
-      admin_rank_boost INTEGER NOT NULL DEFAULT 0,
-      rating_avg REAL NOT NULL DEFAULT 0,
-      reviews_count INTEGER NOT NULL DEFAULT 0,
-      profile_views INTEGER NOT NULL DEFAULT 0,
-      contact_clicks INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS subscriptions (
-      id TEXT PRIMARY KEY,
-      artisan_id TEXT NOT NULL REFERENCES artisans(id) ON DELETE CASCADE,
-      plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
-      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'expired', 'suspended')),
-      starts_at TEXT,
-      expires_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS payments (
-      id TEXT PRIMARY KEY,
-      artisan_id TEXT NOT NULL REFERENCES artisans(id) ON DELETE CASCADE,
-      subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
-      plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE RESTRICT,
-      amount_mad REAL NOT NULL,
-      payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
-      reference_code TEXT NOT NULL,
-      proof_image_url TEXT NOT NULL,
-      payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('pending', 'approved', 'rejected')),
-      admin_note TEXT DEFAULT '',
-      reviewed_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS reviews (
-      id TEXT PRIMARY KEY,
-      artisan_id TEXT NOT NULL REFERENCES artisans(id) ON DELETE CASCADE,
-      author_name TEXT NOT NULL,
-      rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
-      comment TEXT NOT NULL,
-      is_visible INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS reports (
-      id TEXT PRIMARY KEY,
-      artisan_id TEXT NOT NULL REFERENCES artisans(id) ON DELETE CASCADE,
-      reporter_name TEXT NOT NULL,
-      reporter_contact TEXT DEFAULT '',
-      reason TEXT NOT NULL,
-      details TEXT DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
-      admin_note TEXT DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS admin_settings (
-      setting_key TEXT PRIMARY KEY,
-      setting_value TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS contact_messages (
-      id TEXT PRIMARY KEY,
-      full_name TEXT NOT NULL,
-      email_or_phone TEXT NOT NULL,
-      subject TEXT NOT NULL,
-      message TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_cities_region ON cities(region_id);
-    CREATE INDEX IF NOT EXISTS idx_artisans_prof ON artisans(profession_id);
-    CREATE INDEX IF NOT EXISTS idx_artisans_city ON artisans(city_id);
-    CREATE INDEX IF NOT EXISTS idx_artisans_region ON artisans(region_id);
-    CREATE INDEX IF NOT EXISTS idx_artisans_approval ON artisans(approval_status);
-    CREATE INDEX IF NOT EXISTS idx_subs_artisan ON subscriptions(artisan_id, status);
-    CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(payment_status);
-    CREATE INDEX IF NOT EXISTS idx_reviews_artisan ON reviews(artisan_id);
-  `);
-
+  if (fs.existsSync(STORE_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as Partial<StoreData>;
+      store = {
+        ...createEmptyStore(),
+        ...parsed,
+        settings: { ...DEFAULT_HOMEPAGE_SETTINGS, ...(parsed.settings || {}) },
+      };
+    } catch {
+      store = createEmptyStore();
+    }
+  }
   seedInitialData();
+  saveStore();
 }
 
 export function expireOutdatedSubscriptions(): void {
-  db.prepare(
-    `UPDATE subscriptions
-     SET status = 'expired', updated_at = datetime('now')
-     WHERE status = 'active'
-       AND expires_at IS NOT NULL
-       AND datetime(expires_at) < datetime('now')`
-  ).run();
+  const nowMs = Date.now();
+  let changed = false;
+  for (const sub of store.subscriptions) {
+    if (sub.status === 'active' && sub.expires_at && new Date(sub.expires_at).getTime() < nowMs) {
+      sub.status = 'expired';
+      sub.updated_at = nowIso();
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveStore();
+  }
 }
 
 export function recalculateArtisanRating(artisanId: string): void {
-  const row = db
-    .prepare(
-      `SELECT COALESCE(ROUND(AVG(rating), 2), 0) AS avg_rating, COUNT(*) AS total
-       FROM reviews WHERE artisan_id = ? AND is_visible = 1`
-    )
-    .get(artisanId) as { avg_rating: number; total: number };
-
-  db.prepare(
-    `UPDATE artisans SET rating_avg = ?, reviews_count = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(row.avg_rating, row.total, artisanId);
+  const visibleReviews = store.reviews.filter(
+    (r) => r.artisan_id === artisanId && r.is_visible
+  );
+  const artisan = store.artisans.find((a) => a.id === artisanId);
+  if (!artisan) return;
+  artisan.reviews_count = visibleReviews.length;
+  if (visibleReviews.length === 0) {
+    artisan.rating_avg = 0;
+  } else {
+    const sum = visibleReviews.reduce((acc, r) => acc + r.rating, 0);
+    artisan.rating_avg = Math.round((sum / visibleReviews.length) * 100) / 100;
+  }
+  artisan.updated_at = nowIso();
 }
 
-function seedInitialData(): void {
-  // 1. Settings
-  const existingSettings = db
-    .prepare(`SELECT setting_value FROM admin_settings WHERE setting_key = 'homepage'`)
-    .get();
-  if (!existingSettings) {
-    db.prepare(
-      `INSERT INTO admin_settings (setting_key, setting_value) VALUES ('homepage', ?)`
-    ).run(JSON.stringify(DEFAULT_HOMEPAGE_SETTINGS));
-  }
-
-  // 2. Plans
-  const planCount = (db.prepare(`SELECT COUNT(*) AS c FROM plans`).get() as { c: number }).c;
-  if (planCount === 0) {
-    const insertPlan = db.prepare(
-      `INSERT INTO plans (code, name_ar, name_fr, price_mad, duration_months, priority_weight, features_ar, features_fr)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    insertPlan.run('BRONZE', 'الباقة البرونزية', 'Pack Bronze', 50, 1, 1, '[]', '[]');
-    insertPlan.run('SILVER', 'الباقة الفضية', 'Pack Silver', 100, 3, 2, '[]', '[]');
-    insertPlan.run('GOLD', 'الباقة الذهبية', 'Pack Gold', 150, 6, 3, '[]', '[]');
-  }
-
-  // 3. 12 Moroccan Regions
-  const regions = [
-    ['tanger-tetouan-al-hoceima', 'طنجة - تطوان - الحسيمة', 'Tanger-Tétouan-Al Hoceïma', 1],
-    ['oriental', 'الشرق', "L'Oriental", 2],
-    ['fes-meknes', 'فاس - مكناس', 'Fès-Meknès', 3],
-    ['rabat-sale-kenitra', 'الرباط - سلا - القنيطرة', 'Rabat-Salé-Kénitra', 4],
-    ['beni-mellal-khenifra', 'بني ملال - خنيفرة', 'Béni Mellal-Khénifra', 5],
-    ['casablanca-settat', 'الدار البيضاء - سطات', 'Casablanca-Settat', 6],
-    ['marrakech-safi', 'مراكش - آسفي', 'Marrakech-Safi', 7],
-    ['draa-tafilalet', 'درعة - تافيلالت', 'Drâa-Tafilalet', 8],
-    ['souss-massa', 'سوس - ماسة', 'Souss-Massa', 9],
-    ['guelmim-oued-noun', 'كلميم - واد نون', 'Guelmim-Oued Noun', 10],
-    ['laayoune-sakia-el-hamra', 'العيون - الساقية الحمراء', 'Laâyoune-Sakia El Hamra', 11],
-    ['dakhla-oued-ed-dahab', 'الداخلة - وادي الذهب', 'Dakhla-Oued Ed-Dahab', 12],
-  ];
-  const insertRegion = db.prepare(
-    `INSERT OR IGNORE INTO regions (slug, name_ar, name_fr, display_order) VALUES (?, ?, ?, ?)`
-  );
-  for (const r of regions) {
-    insertRegion.run(r[0], r[1], r[2], r[3]);
-  }
-
-  // 4. All Moroccan Cities across all 12 Regions (77 cities)
-  const regionMap = new Map<string, number>();
-  const regRows = db.prepare(`SELECT id, slug FROM regions`).all() as { id: number; slug: string }[];
-  regRows.forEach((r) => regionMap.set(r.slug, r.id));
-
-  const allCities: [string, string, string, string, number][] = [
-    // Tanger-Tétouan-Al Hoceïma
-    ['tanger-tetouan-al-hoceima', 'tangier', 'طنجة', 'Tanger', 1],
-    ['tanger-tetouan-al-hoceima', 'tetouan', 'تطوان', 'Tétouan', 1],
-    ['tanger-tetouan-al-hoceima', 'al-hoceima', 'الحسيمة', 'Al Hoceïma', 0],
-    ['tanger-tetouan-al-hoceima', 'chefchaouen', 'شفشاون', 'Chefchaouen', 0],
-    ['tanger-tetouan-al-hoceima', 'larache', 'العرائش', 'Larache', 0],
-    ['tanger-tetouan-al-hoceima', 'ksar-el-kebir', 'القصر الكبير', 'Ksar El Kebir', 0],
-    ['tanger-tetouan-al-hoceima', 'mdiq', 'المضيق', "M'diq", 0],
-    ['tanger-tetouan-al-hoceima', 'fnideq', 'الفنيدق', 'Fnideq', 0],
-    ['tanger-tetouan-al-hoceima', 'martil', 'مرتيل', 'Martil', 0],
-    ['tanger-tetouan-al-hoceima', 'ouazzane', 'وزان', 'Ouazzane', 0],
-    ['tanger-tetouan-al-hoceima', 'asilah', 'أصيلة', 'Asilah', 0],
-    // L'Oriental
-    ['oriental', 'oujda', 'وجدة', 'Oujda', 1],
-    ['oriental', 'nador', 'الناظور', 'Nador', 0],
-    ['oriental', 'berkane', 'بركان', 'Berkane', 0],
-    ['oriental', 'taourirt', 'تاوريرت', 'Taourirt', 0],
-    ['oriental', 'guercif', 'جرسيف', 'Guercif', 0],
-    ['oriental', 'jerada', 'جرادة', 'Jerada', 0],
-    ['oriental', 'figuig', 'فكيك', 'Figuig', 0],
-    ['oriental', 'driouch', 'الدريوش', 'Driouch', 0],
-    ['oriental', 'zaio', 'زايو', 'Zaïo', 0],
-    // Fès-Meknès
-    ['fes-meknes', 'fes', 'فاس', 'Fès', 1],
-    ['fes-meknes', 'meknes', 'مكناس', 'Meknès', 0],
-    ['fes-meknes', 'taza', 'تازة', 'Taza', 0],
-    ['fes-meknes', 'sefrou', 'صفرو', 'Sefrou', 0],
-    ['fes-meknes', 'ifrane', 'إفران', 'Ifrane', 0],
-    ['fes-meknes', 'azrou', 'أزرو', 'Azrou', 0],
-    ['fes-meknes', 'taounate', 'تاونات', 'Taounate', 0],
-    ['fes-meknes', 'el-hajeb', 'الحاجب', 'El Hajeb', 0],
-    ['fes-meknes', 'boulemane', 'بولمان', 'Boulemane', 0],
-    // Rabat-Salé-Kénitra
-    ['rabat-sale-kenitra', 'rabat', 'الرباط', 'Rabat', 1],
-    ['rabat-sale-kenitra', 'sale', 'سلا', 'Salé', 0],
-    ['rabat-sale-kenitra', 'kenitra', 'القنيطرة', 'Kénitra', 0],
-    ['rabat-sale-kenitra', 'temara', 'تمارة', 'Témara', 0],
-    ['rabat-sale-kenitra', 'skhirat', 'الصخيرات', 'Skhirat', 0],
-    ['rabat-sale-kenitra', 'khemisset', 'الخميسات', 'Khémisset', 0],
-    ['rabat-sale-kenitra', 'tiflet', 'تيفلت', 'Tiflet', 0],
-    ['rabat-sale-kenitra', 'sidi-kacem', 'سيدي قاسم', 'Sidi Kacem', 0],
-    ['rabat-sale-kenitra', 'sidi-slimane', 'سيدي سليمان', 'Sidi Slimane', 0],
-    // Béni Mellal-Khénifra
-    ['beni-mellal-khenifra', 'beni-mellal', 'بني ملال', 'Béni Mellal', 0],
-    ['beni-mellal-khenifra', 'khouribga', 'خريبكة', 'Khouribga', 0],
-    ['beni-mellal-khenifra', 'fquih-ben-salah', 'الفقيه بن صالح', 'Fquih Ben Salah', 0],
-    ['beni-mellal-khenifra', 'khenifra', 'خنيفرة', 'Khénifra', 0],
-    ['beni-mellal-khenifra', 'azilal', 'أزيلال', 'Azilal', 0],
-    ['beni-mellal-khenifra', 'oued-zem', 'وادي زم', 'Oued Zem', 0],
-    ['beni-mellal-khenifra', 'kasba-tadla', 'قصبة تادلة', 'Kasba Tadla', 0],
-    // Casablanca-Settat
-    ['casablanca-settat', 'casablanca', 'الدار البيضاء', 'Casablanca', 1],
-    ['casablanca-settat', 'mohammedia', 'المحمدية', 'Mohammedia', 0],
-    ['casablanca-settat', 'el-jadida', 'الجديدة', 'El Jadida', 0],
-    ['casablanca-settat', 'settat', 'سطات', 'Settat', 0],
-    ['casablanca-settat', 'berrechid', 'برشيد', 'Berrechid', 0],
-    ['casablanca-settat', 'benslimane', 'بنسليمان', 'Benslimane', 0],
-    ['casablanca-settat', 'azemmour', 'أزمور', 'Azemmour', 0],
-    ['casablanca-settat', 'sidi-bennour', 'سيدي بنور', 'Sidi Bennour', 0],
-    // Marrakech-Safi
-    ['marrakech-safi', 'marrakech', 'مراكش', 'Marrakech', 1],
-    ['marrakech-safi', 'safi', 'آسفي', 'Safi', 0],
-    ['marrakech-safi', 'essaouira', 'الصويرة', 'Essaouira', 0],
-    ['marrakech-safi', 'kelaat-sraghna', 'قلعة السراغنة', 'El Kelâa des Sraghna', 0],
-    ['marrakech-safi', 'benguerir', 'ابن جرير', 'Benguerir', 0],
-    ['marrakech-safi', 'youssoufia', 'اليوسفية', 'Youssoufia', 0],
-    ['marrakech-safi', 'chichaoua', 'شيشاوة', 'Chichaoua', 0],
-    // Drâa-Tafilalet
-    ['draa-tafilalet', 'ouarzazate', 'ورزازات', 'Ouarzazate', 0],
-    ['draa-tafilalet', 'errachidia', 'الرشيدية', 'Errachidia', 0],
-    ['draa-tafilalet', 'tinghir', 'تنغير', 'Tinghir', 0],
-    ['draa-tafilalet', 'zagora', 'زاكورة', 'Zagora', 0],
-    ['draa-tafilalet', 'midelt', 'ميدلت', 'Midelt', 0],
-    // Souss-Massa
-    ['souss-massa', 'agadir', 'أكادير', 'Agadir', 1],
-    ['souss-massa', 'inezgane', 'إنزكان', 'Inezgane', 0],
-    ['souss-massa', 'ait-melloul', 'أيت ملول', 'Aït Melloul', 0],
-    ['souss-massa', 'taroudant', 'تارودانت', 'Taroudant', 0],
-    ['souss-massa', 'tiznit', 'تيزنيت', 'Tiznit', 0],
-    ['souss-massa', 'tata', 'طاطا', 'Tata', 0],
-    // Guelmim-Oued Noun
-    ['guelmim-oued-noun', 'guelmim', 'كلميم', 'Guelmim', 0],
-    ['guelmim-oued-noun', 'tan-tan', 'طانطان', 'Tan-Tan', 0],
-    ['guelmim-oued-noun', 'sidi-ifni', 'سيدي إفني', 'Sidi Ifni', 0],
-    ['guelmim-oued-noun', 'assa', 'أسا الزاك', 'Assa-Zag', 0],
-    // Laâyoune-Sakia El Hamra
-    ['laayoune-sakia-el-hamra', 'laayoune', 'العيون', 'Laâyoune', 0],
-    ['laayoune-sakia-el-hamra', 'boujdour', 'بوجدور', 'Boujdour', 0],
-    ['laayoune-sakia-el-hamra', 'es-semara', 'السمارة', 'Es-Semara', 0],
-    ['laayoune-sakia-el-hamra', 'tarfaya', 'طرفاية', 'Tarfaya', 0],
-    // Dakhla-Oued Ed-Dahab
-    ['dakhla-oued-ed-dahab', 'dakhla', 'الداخلة', 'Dakhla', 0],
-    ['dakhla-oued-ed-dahab', 'aousserd', 'أوسرد', 'Aousserd', 0],
-  ];
-
-  const insertCity = db.prepare(
-    `INSERT OR IGNORE INTO cities (region_id, slug, name_ar, name_fr, is_featured) VALUES (?, ?, ?, ?, ?)`
-  );
-  for (const c of allCities) {
-    const regId = regionMap.get(c[0]);
-    if (regId) {
-      insertCity.run(regId, c[1], c[2], c[3], c[4]);
-    }
-  }
-
-  // 5. 20 Moroccan Professions (explicitly highlighting Builder & Aluminum too)
-  const professions: Array<[string, string, string, string, string, string, number]> = [
-    ['builder', 'معلم بناء وترميم', 'Maçon & Bâtiment', 'أشغال البناء العام، الترميم وتجديد المنازل والرياضات', 'Maçonnerie générale, gros œuvre et rénovation complète', 'brick', 1],
-    ['aluminum-technician', 'تقني الألمنيوم و PVC', 'Menuisier Aluminium', 'نوافذ وأبواب الألمنيوم والزجاج المزدوج والستائر', 'Fenêtres, baies vitrées, volets roulants et vérandas alu', 'layers', 2],
-    ['carpenter', 'نجار الخشب والأثاث', 'Menuisier Bois', 'نجارة خشب الأرز والبلوط، تصميم المطابخ والأبواب وخزائن الملابس', 'Menuiserie bois, cuisines sur mesure, portes et dressings', 'hammer', 3],
-    ['electrician', 'كهربائي المنازل والصناعة', 'Électricien', 'التركيبات الكهربائية، لوحات التوزيع وكشف الأعطال', 'Installations électriques résidentielles, tableaux et domotique', 'zap', 4],
-    ['plumber', 'رصاص (سباك)', 'Plombier Sanitaire', 'إصلاح تسربات المياه وتجهيز الحمامات والسخانات', 'Plomberie sanitaire, détection de fuites et chauffe-eau', 'droplets', 5],
-    ['tiler', 'زلايجي ومبلط الرخام', 'Carreleur & Zellige', 'تركيب الزليج الفاسي التقليدي والرخام والسيراميك', 'Pose de zellige traditionnel, marbre, parquet et carrelage', 'grid', 6],
-    ['painter', 'صباغ وديكور الجدران', 'Peintre Décorateur', 'الصباغة العصرية، الياقوت، العنبرة والواجهات', 'Peinture décorative, façades, stuc et revêtements muraux', 'paintbrush', 7],
-    ['plasterer', 'معلم الجبس والديكور', 'Plâtrier & Faux Plafond', 'نقش الجبس المغربي الأصيل والأسقف المعلقة BA13', 'Plâtre traditionnel sculpté, faux plafonds BA13 et moulures', 'compass', 8],
-    ['blacksmith', 'حداد وفنان الحديد', 'Ferronnier d’Art', 'تصنيع الأبواب الحديدية، الدرابزين وشبابيك الحماية', 'Ferronnerie d’art, portails, grilles et structures métalliques', 'shield', 9],
-    ['mechanic', 'ميكانيكي السيارات', 'Mécanicien Auto', 'ميكانيك السيارات والتشخيص الإلكتروني والصيانة', 'Mécanique automobile, diagnostic électronique et entretien', 'wrench', 10],
-    ['ac-technician', 'تقني التكييف والتبريد', 'Technicien Climatisation', 'تركيب وصيانة وتنظيف المكيفات وغرف التبريد', 'Installation, recharge gaz et maintenance climatisation', 'wind', 11],
-    ['appliance-repair', 'إصلاح الأجهزة المنزلية', 'Réparation Électroménager', 'إصلاح الغسالات والثلاجات والأفران في المنزل', 'Dépannage lave-linge, réfrigérateurs, fours et climatiseurs', 'cpu', 12],
-    ['gardener', 'بستاني وتهيئة الحدائق', 'Jardinier Paysagiste', 'تصميم وصيانة الحدائق وأنظمة السقي بالتنقيط', 'Création de jardins, taille, pelouse et arrosage automatique', 'trees', 13],
-    ['cleaner', 'خدمات التنظيف المهني', 'Agent de Nettoyage', 'تنظيف الفيلات والمكاتب وجلي الرخام وما بعد البناء', 'Nettoyage approfondi villas, bureaux et fin de chantier', 'sparkles', 14],
-    ['locksmith', 'صانع المفاتيح والأقفال', 'Serrurier', 'فتح الأقفال وتركيب الأقفال الأمنية وبرمجة المفاتيح', 'Ouverture de portes, serrures haute sécurité et clés', 'key', 15],
-    ['welder', 'لحام الحديد والإينوكس', 'Soudeur Acier & Inox', 'لحام الإينوكس والألمنيوم والهياكل المعدنية', 'Soudure TIG/MIG acier, inox et structures industrielles', 'flame', 16],
-    ['tadelakt-waterproofing', 'معلم تدلاكت والكتامة', 'Maître Tadelakt & Étanchéité', 'أشغال التدلاكت التقليدي وعزل الأسطح والخزانات', 'Tadelakt traditionnel et étanchéité garantie des toitures', 'award', 17],
-    ['glazier', 'معلم الزجاج والمرايا', 'Vitrier & Miroiterie', 'تركيب الزجاج المقوى، المرايا وواجهات المحلات', 'Vitrerie sécurit, miroirs sur mesure et façades de magasins', 'layers', 18],
-    ['solar-technician', 'تقني الطاقة الشمسية', 'Installateur Solaire', 'تركيب الألواح الشمسية ومضخات المياه الفلاحية', 'Panneaux solaires photovoltaïques, chauffe-eau et pompage', 'zap', 19],
-    ['upholsterer', 'منجد الصالونات والأثاث', 'Tapissier & Salons', 'تفصيل وتجديد الصالونات المغربية والأرائك والستائر', 'Confection et rénovation de salons marocains et rideaux', 'sparkles', 20],
-  ];
-
-  const insertOrIgnoreProf = db.prepare(
-    `INSERT OR IGNORE INTO professions (slug, name_ar, name_fr, description_ar, description_fr, icon_key, display_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  );
-  const updateProfOrder = db.prepare(
-    `UPDATE professions SET display_order = ? WHERE slug = ?`
-  );
-  for (const p of professions) {
-    insertOrIgnoreProf.run(p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
-    updateProfOrder.run(p[6], p[0]);
-  }
-
-  ensureRealisticCityAndProfessionDistribution();
-  syncUniqueArtisanPhotosAndReviews();
+export function computeCompleteness(row: {
+  full_name: string;
+  neighborhood: string;
+  phone: string;
+  whatsapp: string;
+  service_description_ar: string;
+  service_description_fr: string;
+  photos: string[];
+}): number {
+  let score = 30;
+  if (row.full_name.trim().length > 3) score += 10;
+  if (row.neighborhood.trim().length > 1) score += 10;
+  if (row.phone.trim().length >= 9 && row.whatsapp.trim().length >= 9) score += 15;
+  if (row.service_description_ar.trim().length >= 30) score += 15;
+  if (row.service_description_fr.trim().length >= 20) score += 5;
+  if (row.photos.length >= 1) score += 15;
+  return Math.min(100, score);
 }
 
 const MAJOR_CITY_TARGETS: Record<string, number> = {
@@ -588,29 +417,235 @@ function getCityTargetCount(slug: string, idx: number): number {
   for (let i = 0; i < slug.length; i++) {
     h = (h * 33 + slug.charCodeAt(i)) >>> 0;
   }
-  // Varied organic count between 5 and 11 (minimum 5 per city, never uniform)
   return 5 + ((idx * 3 + h) % 7);
 }
 
-function ensureRealisticCityAndProfessionDistribution(): void {
-  const profRows = db
-    .prepare(
-      `SELECT id, slug, name_ar, name_fr, description_ar, description_fr
-       FROM professions WHERE is_active = 1 ORDER BY display_order ASC, id ASC`
-    )
-    .all() as Array<{
-    id: number;
-    slug: string;
-    name_ar: string;
-    name_fr: string;
-    description_ar: string;
-    description_fr: string;
-  }>;
+function seedInitialData(): void {
+  if (store.plans.length === 0) {
+    store.plans = [
+      {
+        id: 1,
+        code: 'BRONZE',
+        name_ar: 'الباقة البرونزية',
+        name_fr: 'Pack Bronze',
+        price_mad: 50,
+        duration_months: 1,
+        priority_weight: 1,
+        features_ar: [],
+        features_fr: [],
+        is_active: true,
+      },
+      {
+        id: 2,
+        code: 'SILVER',
+        name_ar: 'الباقة الفضية',
+        name_fr: 'Pack Silver',
+        price_mad: 100,
+        duration_months: 3,
+        priority_weight: 2,
+        features_ar: [],
+        features_fr: [],
+        is_active: true,
+      },
+      {
+        id: 3,
+        code: 'GOLD',
+        name_ar: 'الباقة الذهبية',
+        name_fr: 'Pack Gold',
+        price_mad: 150,
+        duration_months: 6,
+        priority_weight: 3,
+        features_ar: [],
+        features_fr: [],
+        is_active: true,
+      },
+    ];
+  }
 
-  if (profRows.length === 0) return;
+  if (store.regions.length === 0) {
+    const regionSeed: Array<[string, string, string, number]> = [
+      ['tanger-tetouan-al-hoceima', 'طنجة - تطوان - الحسيمة', 'Tanger-Tétouan-Al Hoceïma', 1],
+      ['oriental', 'الشرق', "L'Oriental", 2],
+      ['fes-meknes', 'فاس - مكناس', 'Fès-Meknès', 3],
+      ['rabat-sale-kenitra', 'الرباط - سلا - القنيطرة', 'Rabat-Salé-Kénitra', 4],
+      ['beni-mellal-khenifra', 'بني ملال - خنيفرة', 'Béni Mellal-Khénifra', 5],
+      ['casablanca-settat', 'الدار البيضاء - سطات', 'Casablanca-Settat', 6],
+      ['marrakech-safi', 'مراكش - آسفي', 'Marrakech-Safi', 7],
+      ['draa-tafilalet', 'درعة - تافيلالت', 'Drâa-Tafilalet', 8],
+      ['souss-massa', 'سوس - ماسة', 'Souss-Massa', 9],
+      ['guelmim-oued-noun', 'كلميم - واد نون', 'Guelmim-Oued Noun', 10],
+      ['laayoune-sakia-el-hamra', 'العيون - الساقية الحمراء', 'Laâyoune-Sakia El Hamra', 11],
+      ['dakhla-oued-ed-dahab', 'الداخلة - وادي الذهب', 'Dakhla-Oued Ed-Dahab', 12],
+    ];
+    store.regions = regionSeed.map((r, i) => ({
+      id: i + 1,
+      slug: r[0],
+      name_ar: r[1],
+      name_fr: r[2],
+      display_order: r[3],
+      is_active: true,
+    }));
+  }
 
-  // Weighted profession cycle so high-demand Moroccan crafts appear more often (never identical counts)
-  const profBySlug = new Map(profRows.map((p) => [p.slug, p]));
+  const regionBySlug = new Map(store.regions.map((r) => [r.slug, r.id]));
+  const existingCitySlugs = new Set(store.cities.map((c) => c.slug));
+
+  const allCities: Array<[string, string, string, string, boolean]> = [
+    ['tanger-tetouan-al-hoceima', 'tangier', 'طنجة', 'Tanger', true],
+    ['tanger-tetouan-al-hoceima', 'tetouan', 'تطوان', 'Tétouan', true],
+    ['tanger-tetouan-al-hoceima', 'al-hoceima', 'الحسيمة', 'Al Hoceïma', false],
+    ['tanger-tetouan-al-hoceima', 'chefchaouen', 'شفشاون', 'Chefchaouen', false],
+    ['tanger-tetouan-al-hoceima', 'larache', 'العرائش', 'Larache', false],
+    ['tanger-tetouan-al-hoceima', 'ksar-el-kebir', 'القصر الكبير', 'Ksar El Kebir', false],
+    ['tanger-tetouan-al-hoceima', 'mdiq', 'المضيق', "M'diq", false],
+    ['tanger-tetouan-al-hoceima', 'fnideq', 'الفنيدق', 'Fnideq', false],
+    ['tanger-tetouan-al-hoceima', 'martil', 'مرتيل', 'Martil', false],
+    ['tanger-tetouan-al-hoceima', 'ouazzane', 'وزان', 'Ouazzane', false],
+    ['tanger-tetouan-al-hoceima', 'asilah', 'أصيلة', 'Asilah', false],
+    ['oriental', 'oujda', 'وجدة', 'Oujda', true],
+    ['oriental', 'nador', 'الناظور', 'Nador', false],
+    ['oriental', 'berkane', 'بركان', 'Berkane', false],
+    ['oriental', 'taourirt', 'تاوريرت', 'Taourirt', false],
+    ['oriental', 'guercif', 'جرسيف', 'Guercif', false],
+    ['oriental', 'jerada', 'جرادة', 'Jerada', false],
+    ['oriental', 'figuig', 'فكيك', 'Figuig', false],
+    ['oriental', 'driouch', 'الدريوش', 'Driouch', false],
+    ['oriental', 'zaio', 'زايو', 'Zaïo', false],
+    ['fes-meknes', 'fes', 'فاس', 'Fès', true],
+    ['fes-meknes', 'meknes', 'مكناس', 'Meknès', false],
+    ['fes-meknes', 'taza', 'تازة', 'Taza', false],
+    ['fes-meknes', 'sefrou', 'صفرو', 'Sefrou', false],
+    ['fes-meknes', 'ifrane', 'إفران', 'Ifrane', false],
+    ['fes-meknes', 'azrou', 'أزرو', 'Azrou', false],
+    ['fes-meknes', 'taounate', 'تاونات', 'Taounate', false],
+    ['fes-meknes', 'el-hajeb', 'الحاجب', 'El Hajeb', false],
+    ['fes-meknes', 'boulemane', 'بولمان', 'Boulemane', false],
+    ['rabat-sale-kenitra', 'rabat', 'الرباط', 'Rabat', true],
+    ['rabat-sale-kenitra', 'sale', 'سلا', 'Salé', false],
+    ['rabat-sale-kenitra', 'kenitra', 'القنيطرة', 'Kénitra', false],
+    ['rabat-sale-kenitra', 'temara', 'تمارة', 'Témara', false],
+    ['rabat-sale-kenitra', 'skhirat', 'الصخيرات', 'Skhirat', false],
+    ['rabat-sale-kenitra', 'khemisset', 'الخميسات', 'Khémisset', false],
+    ['rabat-sale-kenitra', 'tiflet', 'تيفلت', 'Tiflet', false],
+    ['rabat-sale-kenitra', 'sidi-kacem', 'سيدي قاسم', 'Sidi Kacem', false],
+    ['rabat-sale-kenitra', 'sidi-slimane', 'سيدي سليمان', 'Sidi Slimane', false],
+    ['beni-mellal-khenifra', 'beni-mellal', 'بني ملال', 'Béni Mellal', false],
+    ['beni-mellal-khenifra', 'khouribga', 'خريبكة', 'Khouribga', false],
+    ['beni-mellal-khenifra', 'fquih-ben-salah', 'الفقيه بن صالح', 'Fquih Ben Salah', false],
+    ['beni-mellal-khenifra', 'khenifra', 'خنيفرة', 'Khénifra', false],
+    ['beni-mellal-khenifra', 'azilal', 'أزيلال', 'Azilal', false],
+    ['beni-mellal-khenifra', 'oued-zem', 'وادي زم', 'Oued Zem', false],
+    ['beni-mellal-khenifra', 'kasba-tadla', 'قصبة تادلة', 'Kasba Tadla', false],
+    ['casablanca-settat', 'casablanca', 'الدار البيضاء', 'Casablanca', true],
+    ['casablanca-settat', 'mohammedia', 'المحمدية', 'Mohammedia', false],
+    ['casablanca-settat', 'el-jadida', 'الجديدة', 'El Jadida', false],
+    ['casablanca-settat', 'settat', 'سطات', 'Settat', false],
+    ['casablanca-settat', 'berrechid', 'برشيد', 'Berrechid', false],
+    ['casablanca-settat', 'benslimane', 'بنسليمان', 'Benslimane', false],
+    ['casablanca-settat', 'azemmour', 'أزمور', 'Azemmour', false],
+    ['casablanca-settat', 'sidi-bennour', 'سيدي بنور', 'Sidi Bennour', false],
+    ['marrakech-safi', 'marrakech', 'مراكش', 'Marrakech', true],
+    ['marrakech-safi', 'safi', 'آسفي', 'Safi', false],
+    ['marrakech-safi', 'essaouira', 'الصويرة', 'Essaouira', false],
+    ['marrakech-safi', 'kelaat-sraghna', 'قلعة السراغنة', 'El Kelâa des Sraghna', false],
+    ['marrakech-safi', 'benguerir', 'ابن جرير', 'Benguerir', false],
+    ['marrakech-safi', 'youssoufia', 'اليوسفية', 'Youssoufia', false],
+    ['marrakech-safi', 'chichaoua', 'شيشاوة', 'Chichaoua', false],
+    ['draa-tafilalet', 'ouarzazate', 'ورزازات', 'Ouarzazate', false],
+    ['draa-tafilalet', 'errachidia', 'الرشيدية', 'Errachidia', false],
+    ['draa-tafilalet', 'tinghir', 'تنغير', 'Tinghir', false],
+    ['draa-tafilalet', 'zagora', 'زاكورة', 'Zagora', false],
+    ['draa-tafilalet', 'midelt', 'ميدلت', 'Midelt', false],
+    ['souss-massa', 'agadir', 'أكادير', 'Agadir', true],
+    ['souss-massa', 'inezgane', 'إنزكان', 'Inezgane', false],
+    ['souss-massa', 'ait-melloul', 'أيت ملول', 'Aït Melloul', false],
+    ['souss-massa', 'taroudant', 'تارودانت', 'Taroudant', false],
+    ['souss-massa', 'tiznit', 'تيزنيت', 'Tiznit', false],
+    ['souss-massa', 'tata', 'طاطا', 'Tata', false],
+    ['guelmim-oued-noun', 'guelmim', 'كلميم', 'Guelmim', false],
+    ['guelmim-oued-noun', 'tan-tan', 'طانطان', 'Tan-Tan', false],
+    ['guelmim-oued-noun', 'sidi-ifni', 'سيدي إفني', 'Sidi Ifni', false],
+    ['guelmim-oued-noun', 'assa', 'أسا الزاك', 'Assa-Zag', false],
+    ['laayoune-sakia-el-hamra', 'laayoune', 'العيون', 'Laâyoune', false],
+    ['laayoune-sakia-el-hamra', 'boujdour', 'بوجدور', 'Boujdour', false],
+    ['laayoune-sakia-el-hamra', 'es-semara', 'السمارة', 'Es-Semara', false],
+    ['laayoune-sakia-el-hamra', 'tarfaya', 'طرفاية', 'Tarfaya', false],
+    ['dakhla-oued-ed-dahab', 'dakhla', 'الداخلة', 'Dakhla', false],
+    ['dakhla-oued-ed-dahab', 'aousserd', 'أوسرد', 'Aousserd', false],
+  ];
+
+  for (const c of allCities) {
+    if (!existingCitySlugs.has(c[1])) {
+      const regId = regionBySlug.get(c[0]);
+      if (regId) {
+        store.cities.push({
+          id: store.nextCityId++,
+          region_id: regId,
+          slug: c[1],
+          name_ar: c[2],
+          name_fr: c[3],
+          is_featured: c[4],
+          is_active: true,
+        });
+        existingCitySlugs.add(c[1]);
+      }
+    }
+  }
+
+  const professionsSeed: Array<[string, string, string, string, string, string, number]> = [
+    ['builder', 'معلم بناء وترميم', 'Maçon & Bâtiment', 'أشغال البناء العام، الترميم وتجديد المنازل والرياضات', 'Maçonnerie générale, gros œuvre et rénovation complète', 'brick', 1],
+    ['aluminum-technician', 'تقني الألمنيوم و PVC', 'Menuisier Aluminium', 'نوافذ وأبواب الألمنيوم والزجاج المزدوج والستائر', 'Fenêtres, baies vitrées, volets roulants et vérandas alu', 'layers', 2],
+    ['carpenter', 'نجار الخشب والأثاث', 'Menuisier Bois', 'نجارة خشب الأرز والبلوط، تصميم المطابخ والأبواب وخزائن الملابس', 'Menuiserie bois, cuisines sur mesure, portes et dressings', 'hammer', 3],
+    ['electrician', 'كهربائي المنازل والصناعة', 'Électricien', 'التركيبات الكهربائية، لوحات التوزيع وكشف الأعطال', 'Installations électriques résidentielles, tableaux et domotique', 'zap', 4],
+    ['plumber', 'رصاص (سباك)', 'Plombier Sanitaire', 'إصلاح تسربات المياه وتجهيز الحمامات والسخانات', 'Plomberie sanitaire, détection de fuites et chauffe-eau', 'droplets', 5],
+    ['tiler', 'زلايجي ومبلط الرخام', 'Carreleur & Zellige', 'تركيب الزليج الفاسي التقليدي والرخام والسيراميك', 'Pose de zellige traditionnel, marbre, parquet et carrelage', 'grid', 6],
+    ['painter', 'صباغ وديكور الجدران', 'Peintre Décorateur', 'الصباغة العصرية، الياقوت، العنبرة والواجهات', 'Peinture décorative, façades, stuc et revêtements muraux', 'paintbrush', 7],
+    ['plasterer', 'معلم الجبس والديكور', 'Plâtrier & Faux Plafond', 'نقش الجبس المغربي الأصيل والأسقف المعلقة BA13', 'Plâtre traditionnel sculpté, faux plafonds BA13 et moulures', 'compass', 8],
+    ['blacksmith', 'حداد وفنان الحديد', 'Ferronnier d’Art', 'تصنيع الأبواب الحديدية، الدرابزين وشبابيك الحماية', 'Ferronnerie d’art, portails, grilles et structures métalliques', 'shield', 9],
+    ['mechanic', 'ميكانيكي السيارات', 'Mécanicien Auto', 'ميكانيك السيارات والتشخيص الإلكتروني والصيانة', 'Mécanique automobile, diagnostic électronique et entretien', 'wrench', 10],
+    ['ac-technician', 'تقني التكييف والتبريد', 'Technicien Climatisation', 'تركيب وصيانة وتنظيف المكيفات وغرف التبريد', 'Installation, recharge gaz et maintenance climatisation', 'wind', 11],
+    ['appliance-repair', 'إصلاح الأجهزة المنزلية', 'Réparation Électroménager', 'إصلاح الغسالات والثلاجات والأفران في المنزل', 'Dépannage lave-linge, réfrigérateurs, fours et climatiseurs', 'cpu', 12],
+    ['gardener', 'بستاني وتهيئة الحدائق', 'Jardinier Paysagiste', 'تصميم وصيانة الحدائق وأنظمة السقي بالتنقيط', 'Création de jardins, taille, pelouse et arrosage automatique', 'trees', 13],
+    ['cleaner', 'خدمات التنظيف المهني', 'Agent de Nettoyage', 'تنظيف الفيلات والمكاتب وجلي الرخام وما بعد البناء', 'Nettoyage approfondi villas, bureaux et fin de chantier', 'sparkles', 14],
+    ['locksmith', 'صانع المفاتيح والأقفال', 'Serrurier', 'فتح الأقفال وتركيب الأقفال الأمنية وبرمجة المفاتيح', 'Ouverture de portes, serrures haute sécurité et clés', 'key', 15],
+    ['welder', 'لحام الحديد والإينوكس', 'Soudeur Acier & Inox', 'لحام الإينوكس والألمنيوم والهياكل المعدنية', 'Soudure TIG/MIG acier, inox et structures industrielles', 'flame', 16],
+    ['tadelakt-waterproofing', 'معلم تدلاكت والكتامة', 'Maître Tadelakt & Étanchéité', 'أشغال التدلاكت التقليدي وعزل الأسطح والخزانات', 'Tadelakt traditionnel et étanchéité garantie des toitures', 'award', 17],
+    ['glazier', 'معلم الزجاج والمرايا', 'Vitrier & Miroiterie', 'تركيب الزجاج المقوى، المرايا وواجهات المحلات', 'Vitrerie sécurit, miroirs sur mesure et façades de magasins', 'layers', 18],
+    ['solar-technician', 'تقني الطاقة الشمسية', 'Installateur Solaire', 'تركيب الألواح الشمسية ومضخات المياه الفلاحية', 'Panneaux solaires photovoltaïques, chauffe-eau et pompage', 'zap', 19],
+    ['upholsterer', 'منجد الصالونات والأثاث', 'Tapissier & Salons', 'تفصيل وتجديد الصالونات المغربية والأرائك والستائر', 'Confection et rénovation de salons marocains et rideaux', 'sparkles', 20],
+  ];
+
+  const profBySlugMap = new Map(store.professions.map((p) => [p.slug, p]));
+  for (const p of professionsSeed) {
+    const existing = profBySlugMap.get(p[0]);
+    if (!existing) {
+      store.professions.push({
+        id: store.nextProfessionId++,
+        slug: p[0],
+        name_ar: p[1],
+        name_fr: p[2],
+        description_ar: p[3],
+        description_fr: p[4],
+        icon_key: p[5],
+        display_order: p[6],
+        is_active: true,
+      });
+    } else {
+      existing.display_order = p[6];
+    }
+  }
+
+  ensureRealisticDistribution();
+  syncUniqueArtisanPhotosAndReviews();
+}
+
+function ensureRealisticDistribution(): void {
+  const activeProfs = store.professions
+    .filter((p) => p.is_active)
+    .sort((a, b) => a.display_order - b.display_order);
+  if (activeProfs.length === 0) return;
+
+  const profBySlug = new Map(activeProfs.map((p) => [p.slug, p]));
   const weightedSlugs = [
     'builder', 'builder', 'builder',
     'aluminum-technician', 'aluminum-technician', 'aluminum-technician',
@@ -633,26 +668,11 @@ function ensureRealisticCityAndProfessionDistribution(): void {
     'solar-technician',
     'upholsterer',
   ];
-  const weightedProfs = weightedSlugs
+  const poolProfs = weightedSlugs
     .map((s) => profBySlug.get(s))
-    .filter((p): p is (typeof profRows)[number] => Boolean(p));
-  const poolProfs = weightedProfs.length > 0 ? weightedProfs : profRows;
+    .filter((p): p is Profession => Boolean(p));
 
-  const cityRows = db
-    .prepare(`SELECT id, region_id, slug, name_ar, name_fr FROM cities WHERE is_active = 1 ORDER BY id ASC`)
-    .all() as Array<{
-    id: number;
-    region_id: number;
-    slug: string;
-    name_ar: string;
-    name_fr: string;
-  }>;
-
-  const planRows = db
-    .prepare(`SELECT id, code, duration_months FROM plans`)
-    .all() as Array<{ id: number; code: string; duration_months: number }>;
-  const planMap = new Map<string, { id: number; months: number }>();
-  planRows.forEach((p) => planMap.set(p.code, { id: p.id, months: p.duration_months }));
+  const planByCode = new Map(store.plans.map((p) => [p.code, p]));
 
   const firstNames = [
     'عبد الرحمان', 'يوسف', 'رشيد', 'مصطفى', 'حمزة',
@@ -697,223 +717,287 @@ function ensureRealisticCityAndProfessionDistribution(): void {
     { author: 'Salma El Fassi', rating: 5, comment: 'Équipe sérieuse, matériel professionnel et résultat impeccable.' },
   ];
 
-  const insertArtisan = db.prepare(
-    `INSERT INTO artisans (
-      id, user_id, full_name, profession_id, region_id, city_id, neighborhood,
-      phone, whatsapp, service_description_ar, service_description_fr,
-      years_experience, photos, approval_status, is_demo, admin_rank_boost,
-      profile_views, contact_clicks
-    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 0, 0, ?, ?)`
-  );
-  const insertSub = db.prepare(
-    `INSERT INTO subscriptions (id, artisan_id, plan_id, status, starts_at, expires_at)
-     VALUES (?, ?, ?, 'active', datetime('now', '-3 days'), datetime('now', '+' || ? || ' months'))`
-  );
-  const insertReview = db.prepare(
-    `INSERT INTO reviews (id, artisan_id, author_name, rating, comment, is_visible)
-     VALUES (?, ?, ?, ?, ?, 1)`
-  );
+  const countByCity = new Map<number, number>();
+  for (const a of store.artisans) {
+    if (a.approval_status === 'approved') {
+      countByCity.set(a.city_id, (countByCity.get(a.city_id) || 0) + 1);
+    }
+  }
 
-  const cityCountStmt = db.prepare(
-    `SELECT COUNT(*) AS c FROM artisans WHERE city_id = ? AND approval_status = 'approved'`
-  );
+  let globalSeq = store.artisans.length;
+  const activeCities = store.cities.filter((c) => c.is_active);
 
-  let globalSeq = (db.prepare(`SELECT COUNT(*) AS c FROM artisans`).get() as { c: number }).c;
+  activeCities.forEach((city, cIdx) => {
+    const existing = countByCity.get(city.id) || 0;
+    const target = getCityTargetCount(city.slug, cIdx);
+    const needed = Math.max(0, target - existing);
 
-  const tx = db.transaction(() => {
-    // Normalize previously seeded profiles so no DEMO markers are shown publicly
-    db.prepare(`UPDATE artisans SET is_demo = 0 WHERE is_demo = 1`).run();
+    for (let i = 0; i < needed; i++) {
+      const slot = existing + i;
+      globalSeq += 1;
+      const prof = poolProfs[(cIdx * 7 + slot * 3 + globalSeq) % poolProfs.length];
+      const first = firstNames[(cIdx * 5 + slot * 3 + globalSeq) % firstNames.length];
+      const last = lastNames[(cIdx * 3 + slot * 7 + globalSeq) % lastNames.length];
+      const fullName = `المعلم ${first} ${last}`;
+      const hoods = neighborhoodsBySlug[city.slug] || ['وسط المدينة', 'الحي الإداري', 'الحي الجديد', 'حي السلام'];
+      const neighborhood = hoods[(slot + cIdx) % hoods.length];
+      const prefixes = ['661', '662', '663', '664', '666', '668', '670', '671'];
+      const prefix = prefixes[(cIdx + slot) % prefixes.length];
+      const phoneSuffix = String(100000 + (globalSeq * 7919) % 899999).padStart(6, '0');
+      const phone = `+212${prefix}${phoneSuffix}`;
+      const exp = 4 + ((cIdx + slot * 2 + globalSeq) % 21);
 
-    cityRows.forEach((city, cIdx) => {
-      const existingInCity = (cityCountStmt.get(city.id) as { c: number }).c;
-      const target = getCityTargetCount(city.slug, cIdx);
-      const needed = Math.max(0, target - existingInCity);
+      const artisanId = crypto.randomUUID();
+      const craftPool = REAL_CRAFT_PHOTOS[prof.slug] || ALL_28_CRAFT_PHOTOS;
+      const primaryPhoto = ALL_28_CRAFT_PHOTOS[globalSeq % ALL_28_CRAFT_PHOTOS.length];
+      const secondPhoto = craftPool[0] === primaryPhoto ? craftPool[1 % craftPool.length] : craftPool[0];
+      const thirdPhoto = craftPool[2 % craftPool.length];
+      const photos = Array.from(new Set([primaryPhoto, secondPhoto, thirdPhoto]));
 
-      for (let i = 0; i < needed; i++) {
-        const slot = existingInCity + i;
-        globalSeq += 1;
-        const prof = poolProfs[(cIdx * 7 + slot * 3 + globalSeq) % poolProfs.length];
-        const first = firstNames[(cIdx * 5 + slot * 3 + globalSeq) % firstNames.length];
-        const last = lastNames[(cIdx * 3 + slot * 7 + globalSeq) % lastNames.length];
-        const fullName = `المعلم ${first} ${last}`;
-        const hoods = neighborhoodsBySlug[city.slug] || ['وسط المدينة', 'الحي الإداري', 'الحي الجديد', 'حي السلام'];
-        const neighborhood = hoods[(slot + cIdx) % hoods.length];
-        const prefixes = ['0661', '0662', '0663', '0664', '0666', '0668', '0670', '0671'];
-        const prefix = prefixes[(cIdx + slot) % prefixes.length].slice(1); // 661, 662...
-        const phoneSuffix = String(100000 + (globalSeq * 7919) % 899999).padStart(6, '0');
-        const phone = `+212${prefix}${phoneSuffix}`;
-        const exp = 4 + ((cIdx + slot * 2 + globalSeq) % 21);
+      const now = nowIso();
+      store.artisans.push({
+        id: artisanId,
+        user_id: null,
+        full_name: fullName,
+        profession_id: prof.id,
+        region_id: city.region_id,
+        city_id: city.id,
+        neighborhood,
+        phone,
+        whatsapp: phone,
+        service_description_ar: `${prof.description_ar} — خدمات احترافية في مدينة ${city.name_ar} (${neighborhood}) مع فريق متخصص وخبرة ${exp} سنة وضمان جودة الإنجاز.`,
+        service_description_fr: `${prof.description_fr} — Équipe qualifiée à ${city.name_fr} (${neighborhood}), ${exp} ans d’expérience, devis clair et travail garanti.`,
+        years_experience: exp,
+        photos,
+        approval_status: 'approved',
+        rejection_reason: '',
+        is_demo: false,
+        admin_rank_boost: 0,
+        rating_avg: 0,
+        reviews_count: 0,
+        profile_views: 60 + ((globalSeq * 17) % 340),
+        contact_clicks: 8 + ((globalSeq * 5) % 65),
+        created_at: now,
+        updated_at: now,
+      });
 
-        const artisanId = crypto.randomUUID();
-        const craftPool = REAL_CRAFT_PHOTOS[prof.slug] || ALL_28_CRAFT_PHOTOS;
-        const primaryPhoto = ALL_28_CRAFT_PHOTOS[globalSeq % ALL_28_CRAFT_PHOTOS.length];
-        const secondPhoto = craftPool[0] === primaryPhoto ? craftPool[1 % craftPool.length] : craftPool[0];
-        const thirdPhoto = craftPool[2 % craftPool.length];
-        const photos = Array.from(new Set([primaryPhoto, secondPhoto, thirdPhoto]));
-
-        const descAr = `${prof.description_ar} — خدمات احترافية في مدينة ${city.name_ar} (${neighborhood}) مع فريق متخصص وخبرة ${exp} سنة وضمان جودة الإنجاز.`;
-        const descFr = `${prof.description_fr} — Équipe qualifiée à ${city.name_fr} (${neighborhood}), ${exp} ans d’expérience, devis clair et travail garanti.`;
-
-        insertArtisan.run(
-          artisanId,
-          fullName,
-          prof.id,
-          city.region_id,
-          city.id,
-          neighborhood,
-          phone,
-          phone,
-          descAr,
-          descFr,
-          exp,
-          JSON.stringify(photos),
-          60 + ((globalSeq * 17) % 340),
-          8 + ((globalSeq * 5) % 65)
-        );
-
-        const tierSeed = (cIdx + slot * 3) % 10;
-        const tierCode = tierSeed < 2 ? 'GOLD' : tierSeed < 5 ? 'SILVER' : tierSeed < 8 ? 'BRONZE' : null;
-        if (tierCode) {
-          const plan = planMap.get(tierCode);
-          if (plan) {
-            insertSub.run(crypto.randomUUID(), artisanId, plan.id, plan.months);
-          }
+      const tierSeed = (cIdx + slot * 3) % 10;
+      const tierCode: 'GOLD' | 'SILVER' | 'BRONZE' | null =
+        tierSeed < 2 ? 'GOLD' : tierSeed < 5 ? 'SILVER' : tierSeed < 8 ? 'BRONZE' : null;
+      if (tierCode) {
+        const plan = planByCode.get(tierCode);
+        if (plan) {
+          store.subscriptions.push({
+            id: crypto.randomUUID(),
+            artisan_id: artisanId,
+            plan_id: plan.id,
+            status: 'active',
+            starts_at: new Date(Date.now() - 3 * 86400_000).toISOString(),
+            expires_at: addMonthsIso(plan.duration_months),
+            created_at: now,
+            updated_at: now,
+          });
         }
-
-        const rev1 = reviewTemplates[(cIdx + slot) % reviewTemplates.length];
-        const rev2 = reviewTemplates[(cIdx + slot + 3) % reviewTemplates.length];
-        insertReview.run(crypto.randomUUID(), artisanId, rev1.author, rev1.rating, rev1.comment);
-        insertReview.run(crypto.randomUUID(), artisanId, rev2.author, rev2.rating, rev2.comment);
-
-        recalculateArtisanRating(artisanId);
       }
-    });
-  });
 
-  tx();
+      const rev1 = reviewTemplates[(cIdx + slot) % reviewTemplates.length];
+      const rev2 = reviewTemplates[(cIdx + slot + 3) % reviewTemplates.length];
+      store.reviews.push(
+        {
+          id: crypto.randomUUID(),
+          artisan_id: artisanId,
+          author_name: rev1.author,
+          rating: rev1.rating,
+          comment: rev1.comment,
+          is_visible: true,
+          created_at: now,
+        },
+        {
+          id: crypto.randomUUID(),
+          artisan_id: artisanId,
+          author_name: rev2.author,
+          rating: rev2.rating,
+          comment: rev2.comment,
+          is_visible: true,
+          created_at: now,
+        }
+      );
+
+      recalculateArtisanRating(artisanId);
+    }
+  });
 }
 
 function syncUniqueArtisanPhotosAndReviews(): void {
-  const allArtisans = db
-    .prepare(
-      `SELECT a.id, a.profession_id, a.photos, a.admin_rank_boost, a.rating_avg,
-              a.full_name, a.neighborhood, a.phone, a.whatsapp,
-              a.service_description_ar, a.service_description_fr,
-              p.slug AS prof_slug,
-              (
-                SELECT CASE pl.code WHEN 'GOLD' THEN 3 WHEN 'SILVER' THEN 2 WHEN 'BRONZE' THEN 1 ELSE 0 END
-                FROM subscriptions s
-                JOIN plans pl ON pl.id = s.plan_id
-                WHERE s.artisan_id = a.id AND s.status = 'active'
-                  AND (s.expires_at IS NULL OR datetime(s.expires_at) >= datetime('now'))
-                ORDER BY datetime(s.created_at) DESC LIMIT 1
-              ) AS pw
-       FROM artisans a
-       JOIN professions p ON p.id = a.profession_id`
-    )
-    .all() as Array<{
-    id: string;
-    profession_id: number;
-    photos: string;
-    admin_rank_boost: number;
-    rating_avg: number;
-    full_name: string;
-    neighborhood: string;
-    phone: string;
-    whatsapp: string;
-    service_description_ar: string;
-    service_description_fr: string;
-    prof_slug: string;
-    pw: number | null;
-  }>;
+  const mapped = getMappedArtisans();
+  const orderIndex = new Map(mapped.map((a, idx) => [a.id, idx]));
+  const profById = new Map(store.professions.map((p) => [p.id, p]));
 
-  // Match exact public ranking order from GET /api/artisans
-  allArtisans.sort((a, b) => {
-    const tierDiff = (b.pw || 0) - (a.pw || 0);
-    if (tierDiff !== 0) return tierDiff;
-    const boostDiff = (b.admin_rank_boost || 0) - (a.admin_rank_boost || 0);
-    if (boostDiff !== 0) return boostDiff;
-    const ratingDiff = (b.rating_avg || 0) - (a.rating_avg || 0);
-    if (Math.abs(ratingDiff) > 0.01) return ratingDiff;
-    const compA = computeCompleteness({
+  const sortedRaw = [...store.artisans].sort(
+    (a, b) => (orderIndex.get(a.id) ?? 99999) - (orderIndex.get(b.id) ?? 99999)
+  );
+
+  sortedRaw.forEach((art, idx) => {
+    const hasCustomUpload = art.photos.some((p) => p.startsWith('/uploads/'));
+    if (!hasCustomUpload) {
+      const prof = profById.get(art.profession_id);
+      const craftPool = REAL_CRAFT_PHOTOS[prof?.slug || ''] || ALL_28_CRAFT_PHOTOS;
+      const primaryPhoto = ALL_28_CRAFT_PHOTOS[idx % ALL_28_CRAFT_PHOTOS.length];
+      const alt1 =
+        craftPool[0] !== primaryPhoto
+          ? craftPool[0]
+          : ALL_28_CRAFT_PHOTOS[(idx + 7) % ALL_28_CRAFT_PHOTOS.length];
+      const alt2 =
+        craftPool[1 % craftPool.length] !== primaryPhoto && craftPool[1 % craftPool.length] !== alt1
+          ? craftPool[1 % craftPool.length]
+          : ALL_28_CRAFT_PHOTOS[(idx + 13) % ALL_28_CRAFT_PHOTOS.length];
+      art.photos = Array.from(new Set([primaryPhoto, alt1, alt2]));
+    }
+  });
+}
+
+export function getMappedArtisans(): Artisan[] {
+  const profMap = new Map(store.professions.map((p) => [p.id, p]));
+  const regionMap = new Map(store.regions.map((r) => [r.id, r]));
+  const cityMap = new Map(store.cities.map((c) => [c.id, c]));
+  const planMap = new Map(store.plans.map((p) => [p.id, p]));
+
+  const subsByArtisan = new Map<string, StoredSubscription[]>();
+  for (const s of store.subscriptions) {
+    const list = subsByArtisan.get(s.artisan_id) || [];
+    list.push(s);
+    subsByArtisan.set(s.artisan_id, list);
+  }
+
+  const latestReviewByArtisan = new Map<string, Review>();
+  for (const r of store.reviews) {
+    if (!r.is_visible) continue;
+    const prev = latestReviewByArtisan.get(r.artisan_id);
+    if (!prev || r.created_at > prev.created_at) {
+      latestReviewByArtisan.set(r.artisan_id, r);
+    }
+  }
+
+  const subRank = (status: StoredSubscription['status']) =>
+    status === 'active' ? 1 : status === 'pending' ? 2 : status === 'expired' ? 3 : 4;
+
+  const result: Artisan[] = store.artisans.map((a) => {
+    const prof = profMap.get(a.profession_id);
+    const reg = regionMap.get(a.region_id);
+    const city = cityMap.get(a.city_id);
+
+    const subs = (subsByArtisan.get(a.id) || []).slice().sort((x, y) => {
+      const sd = subRank(x.status) - subRank(y.status);
+      if (sd !== 0) return sd;
+      return y.created_at.localeCompare(x.created_at);
+    });
+    const topSub = subs[0];
+    const topPlan = topSub ? planMap.get(topSub.plan_id) : undefined;
+    const isSubActive =
+      topSub &&
+      topSub.status === 'active' &&
+      (!topSub.expires_at || new Date(topSub.expires_at).getTime() >= Date.now());
+    const activePlan: PlanCode = isSubActive && topPlan ? topPlan.code : 'NONE';
+
+    const latestRev = latestReviewByArtisan.get(a.id);
+
+    return {
+      id: a.id,
+      user_id: a.user_id,
       full_name: a.full_name,
-      neighborhood: a.neighborhood,
+      profession_id: a.profession_id,
+      profession_name_ar: prof?.name_ar || '',
+      profession_name_fr: prof?.name_fr || '',
+      profession_slug: prof?.slug || '',
+      region_id: a.region_id,
+      region_name_ar: reg?.name_ar || '',
+      region_name_fr: reg?.name_fr || '',
+      city_id: a.city_id,
+      city_name_ar: city?.name_ar || '',
+      city_name_fr: city?.name_fr || '',
+      neighborhood: a.neighborhood || '',
       phone: a.phone,
       whatsapp: a.whatsapp,
       service_description_ar: a.service_description_ar,
-      service_description_fr: a.service_description_fr,
-      photos: ['x'],
-    });
-    const compB = computeCompleteness({
-      full_name: b.full_name,
-      neighborhood: b.neighborhood,
-      phone: b.phone,
-      whatsapp: b.whatsapp,
-      service_description_ar: b.service_description_ar,
-      service_description_fr: b.service_description_fr,
-      photos: ['x'],
-    });
-    return compB - compA;
+      service_description_fr: a.service_description_fr || '',
+      years_experience: a.years_experience,
+      photos: a.photos,
+      approval_status: a.approval_status,
+      rejection_reason: a.rejection_reason || '',
+      is_demo: a.is_demo,
+      admin_rank_boost: a.admin_rank_boost || 0,
+      rating_avg: Number(a.rating_avg || 0),
+      reviews_count: Number(a.reviews_count || 0),
+      profile_views: Number(a.profile_views || 0),
+      contact_clicks: Number(a.contact_clicks || 0),
+      completeness_score: computeCompleteness(a),
+      active_plan: activePlan,
+      subscription_status: topSub ? topSub.status : 'none',
+      subscription_starts_at: topSub?.starts_at || null,
+      subscription_expires_at: topSub?.expires_at || null,
+      is_sponsored: activePlan === 'GOLD',
+      latest_review: latestRev
+        ? {
+            author_name: latestRev.author_name,
+            rating: latestRev.rating,
+            comment: latestRev.comment,
+          }
+        : null,
+      created_at: a.created_at,
+      updated_at: a.updated_at,
+    };
   });
 
-  const updatePhotos = db.prepare(`UPDATE artisans SET photos = ? WHERE id = ?`);
-  const revCountStmt = db.prepare(`SELECT COUNT(*) AS c FROM reviews WHERE artisan_id = ?`);
-  const insertReview = db.prepare(
-    `INSERT INTO reviews (id, artisan_id, author_name, rating, comment, is_visible)
-     VALUES (?, ?, ?, ?, ?, 1)`
-  );
+  const planWeight = (plan: PlanCode) =>
+    plan === 'GOLD' ? 3 : plan === 'SILVER' ? 2 : plan === 'BRONZE' ? 1 : 0;
 
-  const extraReviews = [
-    { author: 'سفيان المراكشي', rating: 5, comment: 'عمل متقون وجودة عالية، أنصح بالتعامل معه.' },
-    { author: 'Yassine Bennani', rating: 5, comment: 'Très professionnel, respect des délais et tarif correct.' },
-    { author: 'خديجة السوسية', rating: 5, comment: 'الخدمة كانت في المستوى المطلوب، شكراً بزاف.' },
-  ];
-
-  const tx = db.transaction(() => {
-    allArtisans.forEach((art, idx) => {
-      if (!art.photos.includes('/uploads/')) {
-        const craftPool = REAL_CRAFT_PHOTOS[art.prof_slug] || ALL_28_CRAFT_PHOTOS;
-        const primaryPhoto = ALL_28_CRAFT_PHOTOS[idx % ALL_28_CRAFT_PHOTOS.length];
-        const alt1 = craftPool[0] !== primaryPhoto ? craftPool[0] : ALL_28_CRAFT_PHOTOS[(idx + 7) % ALL_28_CRAFT_PHOTOS.length];
-        const alt2 =
-          craftPool[1 % craftPool.length] !== primaryPhoto && craftPool[1 % craftPool.length] !== alt1
-            ? craftPool[1 % craftPool.length]
-            : ALL_28_CRAFT_PHOTOS[(idx + 13) % ALL_28_CRAFT_PHOTOS.length];
-
-        const desiredPhotos = Array.from(new Set([primaryPhoto, alt1, alt2]));
-        const nextJson = JSON.stringify(desiredPhotos);
-        if (art.photos !== nextJson) {
-          updatePhotos.run(nextJson, art.id);
-        }
-      }
-
-      const revCount = (revCountStmt.get(art.id) as { c: number }).c;
-      if (revCount < 2) {
-        const rev = extraReviews[idx % extraReviews.length];
-        insertReview.run(crypto.randomUUID(), art.id, rev.author, rev.rating, rev.comment);
-        recalculateArtisanRating(art.id);
-      }
-    });
+  result.sort((a, b) => {
+    const tierDiff = planWeight(b.active_plan) - planWeight(a.active_plan);
+    if (tierDiff !== 0) return tierDiff;
+    const boostDiff = (b.admin_rank_boost || 0) - (a.admin_rank_boost || 0);
+    if (boostDiff !== 0) return boostDiff;
+    const ratingDiff = b.rating_avg - a.rating_avg;
+    if (Math.abs(ratingDiff) > 0.01) return ratingDiff;
+    return b.completeness_score - a.completeness_score;
   });
 
-  tx();
+  return result;
 }
 
-export function computeCompleteness(row: {
-  full_name: string;
-  neighborhood: string;
-  phone: string;
-  whatsapp: string;
-  service_description_ar: string;
-  service_description_fr: string;
-  photos: string[];
-}): number {
-  let score = 30;
-  if (row.full_name.trim().length > 3) score += 10;
-  if (row.neighborhood.trim().length > 1) score += 10;
-  if (row.phone.trim().length >= 9 && row.whatsapp.trim().length >= 9) score += 15;
-  if (row.service_description_ar.trim().length >= 30) score += 15;
-  if (row.service_description_fr.trim().length >= 20) score += 5;
-  if (row.photos.length >= 1) score += 15;
-  return Math.min(100, score);
+export function getMappedArtisanById(id: string): Artisan | undefined {
+  return getMappedArtisans().find((a) => a.id === id);
+}
+
+export function getFeaturedReviews(limit = 9): FeaturedReview[] {
+  const artisanMap = new Map(store.artisans.map((a) => [a.id, a]));
+  const profMap = new Map(store.professions.map((p) => [p.id, p]));
+  const cityMap = new Map(store.cities.map((c) => [c.id, c]));
+
+  return store.reviews
+    .filter((rev) => {
+      if (!rev.is_visible || rev.rating < 4) return false;
+      const art = artisanMap.get(rev.artisan_id);
+      return Boolean(art && art.approval_status === 'approved');
+    })
+    .slice()
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, limit)
+    .map((rev) => {
+      const art = artisanMap.get(rev.artisan_id)!;
+      const prof = profMap.get(art.profession_id);
+      const city = cityMap.get(art.city_id);
+      return {
+        id: rev.id,
+        artisan_id: rev.artisan_id,
+        artisan_name: art.full_name,
+        profession_name_ar: prof?.name_ar || '',
+        profession_name_fr: prof?.name_fr || '',
+        city_name_ar: city?.name_ar || '',
+        city_name_fr: city?.name_fr || '',
+        author_name: rev.author_name,
+        rating: rev.rating,
+        comment: rev.comment,
+        created_at: rev.created_at,
+      };
+    });
 }

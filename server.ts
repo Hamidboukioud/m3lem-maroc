@@ -5,12 +5,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import {
-  db,
+  store,
+  saveStore,
   initDatabase,
   expireOutdatedSubscriptions,
   recalculateArtisanRating,
-  computeCompleteness,
+  getMappedArtisans,
+  getMappedArtisanById,
+  getFeaturedReviews,
+  nowIso,
+  addMonthsIso,
   DEFAULT_HOMEPAGE_SETTINGS,
+  type StoredArtisan,
+  type StoredPayment,
 } from './server/db.ts';
 import {
   hashPassword,
@@ -64,197 +71,21 @@ function requireAuth(role: 'artisan' | 'admin') {
   };
 }
 
-interface RawArtisanRow {
-  id: string;
-  user_id: string | null;
-  full_name: string;
-  profession_id: number;
-  profession_name_ar: string;
-  profession_name_fr: string;
-  profession_slug: string;
-  region_id: number;
-  region_name_ar: string;
-  region_name_fr: string;
-  city_id: number;
-  city_name_ar: string;
-  city_name_fr: string;
-  neighborhood: string;
-  phone: string;
-  whatsapp: string;
-  service_description_ar: string;
-  service_description_fr: string;
-  years_experience: number;
-  photos: string;
-  approval_status: 'pending' | 'approved' | 'rejected';
-  rejection_reason: string;
-  is_demo: number;
-  admin_rank_boost: number;
-  rating_avg: number;
-  reviews_count: number;
-  profile_views: number;
-  contact_clicks: number;
-  created_at: string;
-  updated_at: string;
-  sub_plan_code: string | null;
-  sub_status: string | null;
-  sub_starts_at: string | null;
-  sub_expires_at: string | null;
-  latest_review_author?: string | null;
-  latest_review_rating?: number | null;
-  latest_review_comment?: string | null;
-}
-
-function mapArtisanRow(row: RawArtisanRow): Artisan {
-  let parsedPhotos: string[] = [];
-  try {
-    const raw = JSON.parse(row.photos || '[]');
-    if (Array.isArray(raw)) {
-      parsedPhotos = raw.filter(isValidImageSrc);
-    }
-  } catch {
-    parsedPhotos = [];
-  }
-
-  const isSubActive =
-    row.sub_status === 'active' &&
-    (!row.sub_expires_at || new Date(row.sub_expires_at).getTime() >= Date.now());
-
-  const activePlan: PlanCode =
-    isSubActive &&
-    (row.sub_plan_code === 'GOLD' ||
-      row.sub_plan_code === 'SILVER' ||
-      row.sub_plan_code === 'BRONZE')
-      ? row.sub_plan_code
-      : 'NONE';
-
-  const completeness = computeCompleteness({
-    full_name: row.full_name,
-    neighborhood: row.neighborhood,
-    phone: row.phone,
-    whatsapp: row.whatsapp,
-    service_description_ar: row.service_description_ar,
-    service_description_fr: row.service_description_fr,
-    photos: parsedPhotos,
-  });
-
-  return {
-    id: row.id,
-    user_id: row.user_id,
-    full_name: row.full_name,
-    profession_id: row.profession_id,
-    profession_name_ar: row.profession_name_ar,
-    profession_name_fr: row.profession_name_fr,
-    profession_slug: row.profession_slug,
-    region_id: row.region_id,
-    region_name_ar: row.region_name_ar,
-    region_name_fr: row.region_name_fr,
-    city_id: row.city_id,
-    city_name_ar: row.city_name_ar,
-    city_name_fr: row.city_name_fr,
-    neighborhood: row.neighborhood || '',
-    phone: row.phone,
-    whatsapp: row.whatsapp,
-    service_description_ar: row.service_description_ar,
-    service_description_fr: row.service_description_fr || '',
-    years_experience: row.years_experience,
-    photos: parsedPhotos,
-    approval_status: row.approval_status,
-    rejection_reason: row.rejection_reason || '',
-    is_demo: Boolean(row.is_demo),
-    admin_rank_boost: row.admin_rank_boost || 0,
-    rating_avg: Number(row.rating_avg || 0),
-    reviews_count: Number(row.reviews_count || 0),
-    profile_views: Number(row.profile_views || 0),
-    contact_clicks: Number(row.contact_clicks || 0),
-    completeness_score: completeness,
-    active_plan: activePlan,
-    subscription_status:
-      (row.sub_status as Artisan['subscription_status']) || 'none',
-    subscription_starts_at: row.sub_starts_at,
-    subscription_expires_at: row.sub_expires_at,
-    is_sponsored: activePlan === 'GOLD',
-    latest_review: row.latest_review_comment
-      ? {
-          author_name: row.latest_review_author || '',
-          rating: Number(row.latest_review_rating || 5),
-          comment: row.latest_review_comment,
-        }
-      : null,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-const ARTISAN_BASE_SELECT = `
-  SELECT
-    a.*,
-    p.name_ar AS profession_name_ar,
-    p.name_fr AS profession_name_fr,
-    p.slug AS profession_slug,
-    r.name_ar AS region_name_ar,
-    r.name_fr AS region_name_fr,
-    c.name_ar AS city_name_ar,
-    c.name_fr AS city_name_fr,
-    (
-      SELECT pl.code FROM subscriptions s
-      JOIN plans pl ON pl.id = s.plan_id
-      WHERE s.artisan_id = a.id
-      ORDER BY CASE s.status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'expired' THEN 3 ELSE 4 END,
-               datetime(s.created_at) DESC
-      LIMIT 1
-    ) AS sub_plan_code,
-    (
-      SELECT s.status FROM subscriptions s
-      WHERE s.artisan_id = a.id
-      ORDER BY CASE s.status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'expired' THEN 3 ELSE 4 END,
-               datetime(s.created_at) DESC
-      LIMIT 1
-    ) AS sub_status,
-    (
-      SELECT s.starts_at FROM subscriptions s
-      WHERE s.artisan_id = a.id
-      ORDER BY CASE s.status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'expired' THEN 3 ELSE 4 END,
-               datetime(s.created_at) DESC
-      LIMIT 1
-    ) AS sub_starts_at,
-    (
-      SELECT s.expires_at FROM subscriptions s
-      WHERE s.artisan_id = a.id
-      ORDER BY CASE s.status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'expired' THEN 3 ELSE 4 END,
-               datetime(s.created_at) DESC
-      LIMIT 1
-    ) AS sub_expires_at,
-    (
-      SELECT rev.author_name FROM reviews rev
-      WHERE rev.artisan_id = a.id AND rev.is_visible = 1
-      ORDER BY datetime(rev.created_at) DESC LIMIT 1
-    ) AS latest_review_author,
-    (
-      SELECT rev.rating FROM reviews rev
-      WHERE rev.artisan_id = a.id AND rev.is_visible = 1
-      ORDER BY datetime(rev.created_at) DESC LIMIT 1
-    ) AS latest_review_rating,
-    (
-      SELECT rev.comment FROM reviews rev
-      WHERE rev.artisan_id = a.id AND rev.is_visible = 1
-      ORDER BY datetime(rev.created_at) DESC LIMIT 1
-    ) AS latest_review_comment
-  FROM artisans a
-  JOIN professions p ON p.id = a.profession_id
-  JOIN regions r ON r.id = a.region_id
-  JOIN cities c ON c.id = a.city_id
-`;
-
 function getHomepageSettings(): HomepageSettings {
-  const row = db
-    .prepare(`SELECT setting_value FROM admin_settings WHERE setting_key = 'homepage'`)
-    .get() as { setting_value: string } | undefined;
-  if (!row) return DEFAULT_HOMEPAGE_SETTINGS;
-  try {
-    return { ...DEFAULT_HOMEPAGE_SETTINGS, ...JSON.parse(row.setting_value) };
-  } catch {
-    return DEFAULT_HOMEPAGE_SETTINGS;
-  }
+  return { ...DEFAULT_HOMEPAGE_SETTINGS, ...(store.settings || {}) };
+}
+
+function enrichPayment(pay: StoredPayment) {
+  const plan = store.plans.find((p) => p.id === pay.plan_id);
+  const artisan = store.artisans.find((a) => a.id === pay.artisan_id);
+  return {
+    ...pay,
+    artisan_name: artisan?.full_name || '',
+    artisan_phone: artisan?.phone || '',
+    plan_code: plan?.code || 'BRONZE',
+    plan_name_ar: plan?.name_ar || '',
+    plan_name_fr: plan?.name_fr || '',
+  };
 }
 
 async function startServer(): Promise<void> {
@@ -265,7 +96,7 @@ async function startServer(): Promise<void> {
   fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
   app.use(
     '/uploads',
-    (req, res, next) => {
+    (_req, res, next) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       next();
     },
@@ -281,72 +112,59 @@ async function startServer(): Promise<void> {
 
   app.get('/api/bootstrap', (_req, res) => {
     expireOutdatedSubscriptions();
-    const regions = db
-      .prepare(`SELECT * FROM regions WHERE is_active = 1 ORDER BY display_order ASC`)
-      .all();
-    const cities = db
-      .prepare(
-        `SELECT c.*, r.name_ar AS region_name_ar, r.name_fr AS region_name_fr,
-                (SELECT COUNT(*) FROM artisans a WHERE a.city_id = c.id AND a.approval_status = 'approved') AS artisan_count
-         FROM cities c JOIN regions r ON r.id = c.region_id
-         WHERE c.is_active = 1 AND r.is_active = 1
-         ORDER BY c.is_featured DESC, c.name_ar ASC`
-      )
-      .all();
-    const totalArtisans = (
-      db
-        .prepare(`SELECT COUNT(*) AS c FROM artisans WHERE approval_status = 'approved'`)
-        .get() as { c: number }
-    ).c;
-    const professions = db
-      .prepare(
-        `SELECT p.*,
-          (SELECT COUNT(*) FROM artisans a WHERE a.profession_id = p.id AND a.approval_status = 'approved') AS artisan_count
-         FROM professions p
-         WHERE p.is_active = 1
-         ORDER BY p.display_order ASC, p.id ASC`
-      )
-      .all();
-    const plansRaw = db
-      .prepare(`SELECT * FROM plans WHERE is_active = 1 ORDER BY priority_weight ASC`)
-      .all() as Array<{
-      id: number;
-      code: string;
-      name_ar: string;
-      name_fr: string;
-      price_mad: number;
-      duration_months: number;
-      priority_weight: number;
-      features_ar: string;
-      features_fr: string;
-      is_active: number;
-    }>;
 
-    const plans = plansRaw.map((p) => ({
-      ...p,
-      features_ar: JSON.parse(p.features_ar || '[]'),
-      features_fr: JSON.parse(p.features_fr || '[]'),
-      is_active: Boolean(p.is_active),
-    }));
+    const activeRegions = store.regions
+      .filter((r) => r.is_active)
+      .slice()
+      .sort((a, b) => a.display_order - b.display_order);
 
-    const featuredReviews = db
-      .prepare(
-        `SELECT rev.id, rev.artisan_id, a.full_name AS artisan_name,
-                p.name_ar AS profession_name_ar, p.name_fr AS profession_name_fr,
-                c.name_ar AS city_name_ar, c.name_fr AS city_name_fr,
-                rev.author_name, rev.rating, rev.comment, rev.created_at
-         FROM reviews rev
-         JOIN artisans a ON a.id = rev.artisan_id
-         JOIN professions p ON p.id = a.profession_id
-         JOIN cities c ON c.id = a.city_id
-         WHERE rev.is_visible = 1 AND a.approval_status = 'approved' AND rev.rating >= 4
-         ORDER BY datetime(rev.created_at) DESC
-         LIMIT 9`
-      )
-      .all();
+    const activeRegionMap = new Map(activeRegions.map((r) => [r.id, r]));
+
+    const approvedByCity = new Map<number, number>();
+    const approvedByProf = new Map<number, number>();
+    let totalArtisans = 0;
+
+    for (const a of store.artisans) {
+      if (a.approval_status === 'approved') {
+        totalArtisans += 1;
+        approvedByCity.set(a.city_id, (approvedByCity.get(a.city_id) || 0) + 1);
+        approvedByProf.set(a.profession_id, (approvedByProf.get(a.profession_id) || 0) + 1);
+      }
+    }
+
+    const cities = store.cities
+      .filter((c) => c.is_active && activeRegionMap.has(c.region_id))
+      .map((c) => {
+        const reg = activeRegionMap.get(c.region_id);
+        return {
+          ...c,
+          region_name_ar: reg?.name_ar || '',
+          region_name_fr: reg?.name_fr || '',
+          artisan_count: approvedByCity.get(c.id) || 0,
+        };
+      })
+      .sort((a, b) => {
+        if (a.is_featured !== b.is_featured) return a.is_featured ? -1 : 1;
+        return a.name_ar.localeCompare(b.name_ar, 'ar');
+      });
+
+    const professions = store.professions
+      .filter((p) => p.is_active)
+      .map((p) => ({
+        ...p,
+        artisan_count: approvedByProf.get(p.id) || 0,
+      }))
+      .sort((a, b) => a.display_order - b.display_order || a.id - b.id);
+
+    const plans = store.plans
+      .filter((p) => p.is_active)
+      .slice()
+      .sort((a, b) => a.priority_weight - b.priority_weight);
+
+    const featuredReviews = getFeaturedReviews(9);
 
     res.json({
-      regions,
+      regions: activeRegions,
       cities,
       professions,
       plans,
@@ -362,34 +180,26 @@ async function startServer(): Promise<void> {
     const isTeamScene = rawParam.endsWith('-team');
     const id = isTeamScene ? rawParam.slice(0, -5) : rawParam;
 
-    const row = db
-      .prepare(
-        `SELECT a.id, a.full_name, a.years_experience, a.neighborhood,
-                p.name_ar AS prof_ar, p.name_fr AS prof_fr, p.slug AS prof_slug,
-                c.name_ar AS city_ar, c.name_fr AS city_fr
-         FROM artisans a
-         JOIN professions p ON p.id = a.profession_id
-         JOIN cities c ON c.id = a.city_id
-         WHERE a.id = ?`
-      )
-      .get(id) as
-      | {
-          id: string;
-          full_name: string;
-          years_experience: number;
-          neighborhood: string;
-          prof_ar: string;
-          prof_fr: string;
-          prof_slug: string;
-          city_ar: string;
-          city_fr: string;
-        }
-      | undefined;
-
-    if (!row) {
+    const artisan = store.artisans.find((a) => a.id === id);
+    if (!artisan) {
       res.status(404).send('Not found');
       return;
     }
+
+    const prof = store.professions.find((p) => p.id === artisan.profession_id);
+    const city = store.cities.find((c) => c.id === artisan.city_id);
+
+    const row = {
+      id: artisan.id,
+      full_name: artisan.full_name,
+      years_experience: artisan.years_experience,
+      neighborhood: artisan.neighborhood,
+      prof_ar: prof?.name_ar || '',
+      prof_fr: prof?.name_fr || '',
+      prof_slug: prof?.slug || '',
+      city_ar: city?.name_ar || '',
+      city_fr: city?.name_fr || '',
+    };
 
     const palettes = [
       { bg1: '#072419', bg2: '#124634', accent: '#D4AF37', soft: '#F3DFB1', cloth1: '#0F523D', cloth2: '#C6973F', cloth3: '#1E3A5F' },
@@ -434,7 +244,6 @@ async function startServer(): Promise<void> {
     const safeCity = escapeXml(`${row.city_fr} · ${row.years_experience} ANS EXP`);
     const safeHood = escapeXml(row.neighborhood || row.city_ar);
 
-    // Craft-specific animated tool glyph
     let craftProp = '';
     if (row.prof_slug === 'builder' || row.prof_slug === 'tiler' || row.prof_slug === 'tadelakt-waterproofing') {
       craftProp = `
@@ -492,8 +301,6 @@ async function startServer(): Promise<void> {
   </defs>
   <rect width="800" height="600" fill="url(#g)" />
   <rect width="800" height="600" fill="url(#zellige)" />
-
-  <!-- Subtle Animated Zellige Rosette Watermark -->
   <g transform="translate(400 220)" opacity="0.22">
     <g>
       <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="38s" repeatCount="indefinite"/>
@@ -501,66 +308,46 @@ async function startServer(): Promise<void> {
       <rect x="-125" y="-125" width="250" height="250" transform="rotate(45)" fill="none" stroke="${pal.accent}" stroke-width="1.8" />
     </g>
   </g>
-
-  <!-- Moroccan Arch Frame -->
   <path d="M110 545 L110 215 Q110 58 400 40 Q690 58 690 215 L690 545 Z" fill="${pal.bg1}" fill-opacity="0.38" stroke="${pal.accent}" stroke-opacity="0.42" stroke-width="2" />
-
-  <!-- Craft-Specific Animated Scene Prop -->
   ${craftProp}
-
-  <!-- Multi-Person Animated Craft Crew (3 Distinct Specialists in Motion) -->
-  <!-- Person 1 (Left Artisan) -->
   <g transform="translate(230 250)">
     <animateTransform attributeName="transform" type="translate" values="230 250; 230 242; 230 250" dur="3.4s" repeatCount="indefinite"/>
     <path d="M-46 115 C-46 68 -24 52 0 52 C24 52 46 68 46 115 Z" fill="${pal.cloth3}" stroke="${pal.soft}" stroke-opacity="0.45" stroke-width="1.5"/>
     <circle cx="0" cy="24" r="24" fill="${s2}"/>
-    <!-- Moroccan Tagiya / Work Cap -->
     <path d="M-23 18 C-21 -4 21 -4 23 18 Z" fill="${h2}"/>
-    <!-- Beard / Expression -->
     <path d="M-12 31 Q0 42 12 31" fill="none" stroke="#1F1612" stroke-width="4" stroke-linecap="round"/>
     <circle cx="-7" cy="21" r="2.2" fill="#1F1612"/>
     <circle cx="7" cy="21" r="2.2" fill="#1F1612"/>
-    <!-- Animated Tool Arm -->
     <g>
       <animateTransform attributeName="transform" type="rotate" values="-8 22 72; 12 22 72; -8 22 72" dur="2.6s" repeatCount="indefinite"/>
       <rect x="20" y="64" width="34" height="9" rx="4" fill="${s2}"/>
       <rect x="46" y="42" width="7" height="34" rx="2" fill="${pal.accent}"/>
     </g>
   </g>
-
-  <!-- Person 3 (Right Specialist) -->
   <g transform="translate(465 252)">
     <animateTransform attributeName="transform" type="translate" values="465 252; 465 244; 465 252" dur="3.9s" repeatCount="indefinite"/>
     <path d="M-44 113 C-44 68 -22 52 0 52 C22 52 44 68 44 113 Z" fill="${pal.cloth2}" stroke="${pal.soft}" stroke-opacity="0.45" stroke-width="1.5"/>
     <circle cx="0" cy="24" r="23" fill="${s3}"/>
-    <!-- Safety Helmet -->
     <path d="M-25 17 C-24 -6 24 -6 25 17 Z" fill="${h3}"/>
     <rect x="-27" y="14" width="54" height="5" rx="2.5" fill="${h3}"/>
     <circle cx="-7" cy="22" r="2.1" fill="#1F1612"/>
     <circle cx="7" cy="22" r="2.1" fill="#1F1612"/>
     <path d="M-7 32 Q0 37 7 32" fill="none" stroke="#1F1612" stroke-width="2.2" stroke-linecap="round"/>
   </g>
-
-  <!-- Person 2 (Center Lead M3allem) -->
   <g transform="translate(348 222)">
     <animateTransform attributeName="transform" type="translate" values="348 222; 348 214; 348 222" dur="3.1s" repeatCount="indefinite"/>
     <path d="M-56 142 C-56 82 -30 62 0 62 C30 62 56 82 56 142 Z" fill="${pal.cloth1}" stroke="${pal.accent}" stroke-width="2"/>
-    <!-- Apron / Vest Straps -->
     <rect x="-24" y="72" width="48" height="68" rx="6" fill="${pal.bg2}" fill-opacity="0.72" stroke="${pal.accent}" stroke-opacity="0.6" stroke-width="1.4"/>
     <text x="0" y="114" text-anchor="middle" font-family="Cairo, Arial, sans-serif" font-size="20" font-weight="800" fill="${pal.soft}">${initials}</text>
-    <!-- Head & Facial Detail -->
     <circle cx="0" cy="28" r="29" fill="${s1}"/>
     <path d="M-28 20 C-26 -8 26 -8 28 20 Z" fill="${h1}"/>
     <circle cx="-9" cy="26" r="2.6" fill="#1F1612"/>
     <circle cx="9" cy="26" r="2.6" fill="#1F1612"/>
     <path d="M-14 36 Q0 49 14 36" fill="none" stroke="#1F1612" stroke-width="4.5" stroke-linecap="round"/>
-    <!-- Gold Badge Pin -->
     <circle cx="-30" cy="90" r="8" fill="${pal.accent}">
       <animate attributeName="opacity" values="0.75;1;0.75" dur="2s" repeatCount="indefinite"/>
     </circle>
   </g>
-
-  <!-- Workshop Floor & Banner Plate -->
   <rect x="135" y="365" width="530" height="150" rx="14" fill="${pal.bg1}" fill-opacity="0.88" stroke="${pal.accent}" stroke-opacity="0.45" stroke-width="1.5"/>
   <text x="400" y="405" text-anchor="middle" font-family="Cairo, Arial, sans-serif" font-size="25" font-weight="800" fill="#FFFFFF">${safeName}</text>
   <text x="400" y="440" text-anchor="middle" font-family="Cairo, Arial, sans-serif" font-size="17" font-weight="700" letter-spacing="2.5" fill="${pal.accent}">${safeProfFr}</text>
@@ -584,11 +371,15 @@ async function startServer(): Promise<void> {
     const minRating = Number(req.query.minRating) || 0;
     const planFilter = sanitizeText(req.query.plan, 20).toUpperCase();
 
-    const rows = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.approval_status = 'approved' AND p.is_active = 1 AND c.is_active = 1`)
-      .all() as RawArtisanRow[];
+    const activeProfIds = new Set(store.professions.filter((p) => p.is_active).map((p) => p.id));
+    const activeCityIds = new Set(store.cities.filter((c) => c.is_active).map((c) => c.id));
 
-    let items = rows.map(mapArtisanRow);
+    let items = getMappedArtisans().filter(
+      (a) =>
+        a.approval_status === 'approved' &&
+        activeProfIds.has(a.profession_id) &&
+        activeCityIds.has(a.city_id)
+    );
 
     if (professionId > 0) {
       items = items.filter((a) => a.profession_id === professionId);
@@ -641,8 +432,6 @@ async function startServer(): Promise<void> {
       return score;
     };
 
-    // Ranking: 1. Gold, 2. Silver, 3. Bronze, 4. Free/Expired
-    // Within each tier: admin boost, relevance, rating, completeness
     items.sort((a, b) => {
       const tierDiff = planWeight(b.active_plan) - planWeight(a.active_plan);
       if (tierDiff !== 0) return tierDiff;
@@ -661,34 +450,31 @@ async function startServer(): Promise<void> {
   app.get('/api/artisans/:id', (req, res) => {
     expireOutdatedSubscriptions();
     const id = sanitizeText(req.params.id, 64);
-    const row = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.id = ? AND a.approval_status = 'approved'`)
-      .get(id) as RawArtisanRow | undefined;
-
-    if (!row) {
+    const raw = store.artisans.find((a) => a.id === id && a.approval_status === 'approved');
+    if (!raw) {
       res.status(404).json({ error: 'Artisan profile not found' });
       return;
     }
 
-    db.prepare(`UPDATE artisans SET profile_views = profile_views + 1 WHERE id = ?`).run(id);
+    raw.profile_views += 1;
+    saveStore();
 
-    const reviews = db
-      .prepare(
-        `SELECT id, artisan_id, author_name, rating, comment, is_visible, created_at
-         FROM reviews WHERE artisan_id = ? AND is_visible = 1
-         ORDER BY datetime(created_at) DESC`
-      )
-      .all(id);
+    const artisan = getMappedArtisanById(id);
+    const reviews = store.reviews
+      .filter((r) => r.artisan_id === id && r.is_visible)
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
-    res.json({
-      artisan: mapArtisanRow(row),
-      reviews,
-    });
+    res.json({ artisan, reviews });
   });
 
   app.post('/api/artisans/:id/contact-click', (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    db.prepare(`UPDATE artisans SET contact_clicks = contact_clicks + 1 WHERE id = ?`).run(id);
+    const artisan = store.artisans.find((a) => a.id === id);
+    if (artisan) {
+      artisan.contact_clicks += 1;
+      saveStore();
+    }
     res.json({ ok: true });
   });
 
@@ -711,31 +497,29 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const exists = db
-      .prepare(`SELECT id FROM artisans WHERE id = ? AND approval_status = 'approved'`)
-      .get(artisanId);
+    const exists = store.artisans.find(
+      (a) => a.id === artisanId && a.approval_status === 'approved'
+    );
     if (!exists) {
       res.status(404).json({ error: 'Artisan not found' });
       return;
     }
 
-    const reviewId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO reviews (id, artisan_id, author_name, rating, comment, is_visible)
-       VALUES (?, ?, ?, ?, ?, 1)`
-    ).run(reviewId, artisanId, authorName, rating, comment);
-
+    const created = {
+      id: crypto.randomUUID(),
+      artisan_id: artisanId,
+      author_name: authorName,
+      rating,
+      comment,
+      is_visible: true,
+      created_at: nowIso(),
+    };
+    store.reviews.push(created);
     recalculateArtisanRating(artisanId);
+    saveStore();
 
-    const created = db.prepare(`SELECT * FROM reviews WHERE id = ?`).get(reviewId);
-    const updatedArtisan = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.id = ?`)
-      .get(artisanId) as RawArtisanRow;
-
-    res.status(201).json({
-      review: created,
-      artisan: mapArtisanRow(updatedArtisan),
-    });
+    const updatedArtisan = getMappedArtisanById(artisanId);
+    res.status(201).json({ review: created, artisan: updatedArtisan });
   });
 
   app.post('/api/artisans/:id/reports', writeLimiter, (req, res) => {
@@ -750,17 +534,27 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const exists = db.prepare(`SELECT id FROM artisans WHERE id = ?`).get(artisanId);
+    const exists = store.artisans.find((a) => a.id === artisanId);
     if (!exists) {
       res.status(404).json({ error: 'Artisan not found' });
       return;
     }
 
     const reportId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO reports (id, artisan_id, reporter_name, reporter_contact, reason, details, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'open')`
-    ).run(reportId, artisanId, reporterName, reporterContact, reason, details);
+    const now = nowIso();
+    store.reports.push({
+      id: reportId,
+      artisan_id: artisanId,
+      reporter_name: reporterName,
+      reporter_contact: reporterContact,
+      reason,
+      details,
+      status: 'open',
+      admin_note: '',
+      created_at: now,
+      updated_at: now,
+    });
+    saveStore();
 
     res.status(201).json({ ok: true, id: reportId });
   });
@@ -777,10 +571,15 @@ async function startServer(): Promise<void> {
     }
 
     const id = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO contact_messages (id, full_name, email_or_phone, subject, message)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(id, fullName, emailOrPhone, subject || 'General Inquiry', message);
+    store.contactMessages.push({
+      id,
+      full_name: fullName,
+      email_or_phone: emailOrPhone,
+      subject: subject || 'General Inquiry',
+      message,
+      created_at: nowIso(),
+    });
+    saveStore();
 
     res.status(201).json({ ok: true, id });
   });
@@ -815,19 +614,15 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const prof = db
-      .prepare(`SELECT id FROM professions WHERE id = ? AND is_active = 1`)
-      .get(professionId);
-    const city = db
-      .prepare(`SELECT id, region_id FROM cities WHERE id = ? AND is_active = 1`)
-      .get(cityId) as { id: number; region_id: number } | undefined;
+    const prof = store.professions.find((p) => p.id === professionId && p.is_active);
+    const city = store.cities.find((c) => c.id === cityId && c.is_active);
 
     if (!prof || !city) {
       res.status(400).json({ error: 'Invalid profession or city selection.' });
       return;
     }
 
-    const existingUser = db.prepare(`SELECT id FROM users WHERE email = ?`).get(email);
+    const existingUser = store.users.find((u) => u.email === email);
     if (existingUser) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
@@ -836,35 +631,47 @@ async function startServer(): Promise<void> {
     const userId = crypto.randomUUID();
     const artisanId = crypto.randomUUID();
     const passwordHash = hashPassword(password);
+    const now = nowIso();
 
-    const tx = db.transaction(() => {
-      db.prepare(
-        `INSERT INTO users (id, username, email, password_hash, full_name, phone, role)
-         VALUES (?, ?, ?, ?, ?, ?, 'artisan')`
-      ).run(userId, null, email, passwordHash, fullName, phone);
-
-      db.prepare(
-        `INSERT INTO artisans (
-          id, user_id, full_name, profession_id, region_id, city_id, neighborhood,
-          phone, whatsapp, service_description_ar, service_description_fr,
-          years_experience, photos, approval_status, is_demo
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'pending', 0)`
-      ).run(
-        artisanId,
-        userId,
-        fullName,
-        professionId,
-        city.region_id,
-        city.id,
-        neighborhood,
-        phone,
-        whatsapp || phone,
-        descAr,
-        descFr,
-        yearsExp
-      );
+    store.users.push({
+      id: userId,
+      username: null,
+      email,
+      password_hash: passwordHash,
+      full_name: fullName,
+      phone,
+      role: 'artisan',
+      is_active: true,
+      created_at: now,
+      updated_at: now,
     });
-    tx();
+
+    store.artisans.push({
+      id: artisanId,
+      user_id: userId,
+      full_name: fullName,
+      profession_id: professionId,
+      region_id: city.region_id,
+      city_id: city.id,
+      neighborhood,
+      phone,
+      whatsapp: whatsapp || phone,
+      service_description_ar: descAr,
+      service_description_fr: descFr,
+      years_experience: yearsExp,
+      photos: [],
+      approval_status: 'pending',
+      rejection_reason: '',
+      is_demo: false,
+      admin_rank_boost: 0,
+      rating_avg: 0,
+      reviews_count: 0,
+      profile_views: 0,
+      contact_clicks: 0,
+      created_at: now,
+      updated_at: now,
+    });
+    saveStore();
 
     const token = signSessionToken({
       sub: userId,
@@ -885,24 +692,11 @@ async function startServer(): Promise<void> {
     const email = sanitizeText(req.body?.email, 120).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    const user = db
-      .prepare(
-        `SELECT id, username, email, password_hash, full_name, role, is_active
-         FROM users WHERE email = ? AND role = 'artisan'`
-      )
-      .get(email) as
-      | {
-          id: string;
-          username: string | null;
-          email: string;
-          password_hash: string;
-          full_name: string;
-          role: 'artisan';
-          is_active: number;
-        }
-      | undefined;
+    const user = store.users.find(
+      (u) => u.email === email && u.role === 'artisan' && u.is_active
+    );
 
-    if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
+    if (!user || !verifyPassword(password, user.password_hash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
@@ -930,43 +724,30 @@ async function startServer(): Promise<void> {
   app.get('/api/artisan/me', requireAuth('artisan'), (req: AuthedRequest, res) => {
     expireOutdatedSubscriptions();
     const userId = req.auth!.sub;
-    const row = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.user_id = ?`)
-      .get(userId) as RawArtisanRow | undefined;
-
-    if (!row) {
+    const raw = store.artisans.find((a) => a.user_id === userId);
+    if (!raw) {
       res.status(404).json({ error: 'Artisan profile not found.' });
       return;
     }
 
-    const payments = db
-      .prepare(
-        `SELECT pay.*, pl.code AS plan_code, pl.name_ar AS plan_name_ar, pl.name_fr AS plan_name_fr
-         FROM payments pay
-         JOIN plans pl ON pl.id = pay.plan_id
-         WHERE pay.artisan_id = ?
-         ORDER BY datetime(pay.created_at) DESC`
-      )
-      .all(row.id);
+    const artisan = getMappedArtisanById(raw.id);
+    const payments = store.payments
+      .filter((p) => p.artisan_id === raw.id)
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map(enrichPayment);
 
-    const reviews = db
-      .prepare(
-        `SELECT * FROM reviews WHERE artisan_id = ? AND is_visible = 1 ORDER BY datetime(created_at) DESC`
-      )
-      .all(row.id);
+    const reviews = store.reviews
+      .filter((r) => r.artisan_id === raw.id && r.is_visible)
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
-    res.json({
-      artisan: mapArtisanRow(row),
-      payments,
-      reviews,
-    });
+    res.json({ artisan, payments, reviews });
   });
 
   app.put('/api/artisan/me', requireAuth('artisan'), (req: AuthedRequest, res) => {
     const userId = req.auth!.sub;
-    const existing = db
-      .prepare(`SELECT id FROM artisans WHERE user_id = ?`)
-      .get(userId) as { id: string } | undefined;
+    const existing = store.artisans.find((a) => a.user_id === userId);
     if (!existing) {
       res.status(404).json({ error: 'Artisan profile not found.' });
       return;
@@ -982,44 +763,28 @@ async function startServer(): Promise<void> {
     const descAr = sanitizeText(req.body?.service_description_ar, 1200);
     const descFr = sanitizeText(req.body?.service_description_fr, 1200);
 
-    const city = db
-      .prepare(`SELECT id, region_id FROM cities WHERE id = ? AND is_active = 1`)
-      .get(cityId) as { id: number; region_id: number } | undefined;
-    const prof = db
-      .prepare(`SELECT id FROM professions WHERE id = ? AND is_active = 1`)
-      .get(professionId);
+    const city = store.cities.find((c) => c.id === cityId && c.is_active);
+    const prof = store.professions.find((p) => p.id === professionId && p.is_active);
 
     if (!fullName || !phone || !descAr || !city || !prof) {
       res.status(400).json({ error: 'Please complete all required profile fields.' });
       return;
     }
 
-    db.prepare(
-      `UPDATE artisans
-       SET full_name = ?, profession_id = ?, region_id = ?, city_id = ?,
-           neighborhood = ?, phone = ?, whatsapp = ?,
-           service_description_ar = ?, service_description_fr = ?,
-           years_experience = ?, updated_at = datetime('now')
-       WHERE id = ? AND user_id = ?`
-    ).run(
-      fullName,
-      professionId,
-      city.region_id,
-      city.id,
-      neighborhood,
-      phone,
-      whatsapp || phone,
-      descAr,
-      descFr,
-      yearsExp,
-      existing.id,
-      userId
-    );
+    existing.full_name = fullName;
+    existing.profession_id = professionId;
+    existing.region_id = city.region_id;
+    existing.city_id = city.id;
+    existing.neighborhood = neighborhood;
+    existing.phone = phone;
+    existing.whatsapp = whatsapp || phone;
+    existing.service_description_ar = descAr;
+    existing.service_description_fr = descFr;
+    existing.years_experience = yearsExp;
+    existing.updated_at = nowIso();
+    saveStore();
 
-    const updated = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.id = ?`)
-      .get(existing.id) as RawArtisanRow;
-    res.json({ artisan: mapArtisanRow(updated) });
+    res.json({ artisan: getMappedArtisanById(existing.id) });
   });
 
   app.post(
@@ -1028,17 +793,13 @@ async function startServer(): Promise<void> {
     writeLimiter,
     (req: AuthedRequest, res) => {
       const userId = req.auth!.sub;
-      const artisan = db
-        .prepare(`SELECT id, photos FROM artisans WHERE user_id = ?`)
-        .get(userId) as { id: string; photos: string } | undefined;
-
+      const artisan = store.artisans.find((a) => a.user_id === userId);
       if (!artisan) {
         res.status(404).json({ error: 'Artisan profile not found.' });
         return;
       }
 
-      const currentPhotos = JSON.parse(artisan.photos || '[]') as string[];
-      if (currentPhotos.length >= 6) {
+      if (artisan.photos.length >= 6) {
         res.status(400).json({ error: 'Maximum 6 portfolio photos allowed.' });
         return;
       }
@@ -1050,34 +811,29 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const nextPhotos = [...currentPhotos, saved.url];
-      db.prepare(
-        `UPDATE artisans SET photos = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(JSON.stringify(nextPhotos), artisan.id);
+      artisan.photos = [...artisan.photos, saved.url];
+      artisan.updated_at = nowIso();
+      saveStore();
 
-      res.status(201).json({ url: saved.url, photos: nextPhotos });
+      res.status(201).json({ url: saved.url, photos: artisan.photos });
     }
   );
 
   app.delete('/api/artisan/photos', requireAuth('artisan'), (req: AuthedRequest, res) => {
     const userId = req.auth!.sub;
     const urlToRemove = sanitizeText(req.body?.url, 250);
-    const artisan = db
-      .prepare(`SELECT id, photos FROM artisans WHERE user_id = ?`)
-      .get(userId) as { id: string; photos: string } | undefined;
+    const artisan = store.artisans.find((a) => a.user_id === userId);
 
     if (!artisan) {
       res.status(404).json({ error: 'Artisan profile not found.' });
       return;
     }
 
-    const currentPhotos = JSON.parse(artisan.photos || '[]') as string[];
-    const nextPhotos = currentPhotos.filter((p) => p !== urlToRemove);
-    db.prepare(
-      `UPDATE artisans SET photos = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(JSON.stringify(nextPhotos), artisan.id);
+    artisan.photos = artisan.photos.filter((p) => p !== urlToRemove);
+    artisan.updated_at = nowIso();
+    saveStore();
 
-    res.json({ photos: nextPhotos });
+    res.json({ photos: artisan.photos });
   });
 
   app.post(
@@ -1086,9 +842,7 @@ async function startServer(): Promise<void> {
     writeLimiter,
     (req: AuthedRequest, res) => {
       const userId = req.auth!.sub;
-      const artisan = db
-        .prepare(`SELECT id FROM artisans WHERE user_id = ?`)
-        .get(userId) as { id: string } | undefined;
+      const artisan = store.artisans.find((a) => a.user_id === userId);
       if (!artisan) {
         res.status(404).json({ error: 'Artisan profile not found.' });
         return;
@@ -1100,12 +854,7 @@ async function startServer(): Promise<void> {
       const proofDataUrl =
         typeof req.body?.proof_image_data === 'string' ? req.body.proof_image_data : '';
 
-      const plan = db
-        .prepare(`SELECT * FROM plans WHERE code = ? AND is_active = 1`)
-        .get(planCode) as
-        | { id: number; code: string; price_mad: number; duration_months: number }
-        | undefined;
-
+      const plan = store.plans.find((p) => p.code === planCode && p.is_active);
       if (!plan) {
         res.status(400).json({ error: 'Selected plan does not exist.' });
         return;
@@ -1121,42 +870,41 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const now = nowIso();
       const paymentId = crypto.randomUUID();
       const subId = crypto.randomUUID();
 
-      // Never activate subscription here! It remains strictly 'pending' until Admin reviews and approves.
-      const tx = db.transaction(() => {
-        db.prepare(
-          `INSERT INTO subscriptions (id, artisan_id, plan_id, status)
-           VALUES (?, ?, ?, 'pending')`
-        ).run(subId, artisan.id, plan.id);
-
-        db.prepare(
-          `INSERT INTO payments (
-            id, artisan_id, subscription_id, plan_id, amount_mad,
-            payment_method, reference_code, proof_image_url, payment_status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
-        ).run(
-          paymentId,
-          artisan.id,
-          subId,
-          plan.id,
-          plan.price_mad,
-          paymentMethod,
-          referenceCode,
-          savedProof.url
-        );
+      // Strictly 'pending' until Admin verifies manual transfer proof
+      store.subscriptions.push({
+        id: subId,
+        artisan_id: artisan.id,
+        plan_id: plan.id,
+        status: 'pending',
+        starts_at: null,
+        expires_at: null,
+        created_at: now,
+        updated_at: now,
       });
-      tx();
 
-      const created = db
-        .prepare(
-          `SELECT pay.*, pl.code AS plan_code, pl.name_ar AS plan_name_ar, pl.name_fr AS plan_name_fr
-           FROM payments pay JOIN plans pl ON pl.id = pay.plan_id WHERE pay.id = ?`
-        )
-        .get(paymentId);
+      const createdPay: StoredPayment = {
+        id: paymentId,
+        artisan_id: artisan.id,
+        subscription_id: subId,
+        plan_id: plan.id,
+        amount_mad: plan.price_mad,
+        payment_method: paymentMethod,
+        reference_code: referenceCode,
+        proof_image_url: savedProof.url,
+        payment_status: 'pending',
+        admin_note: '',
+        reviewed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.payments.push(createdPay);
+      saveStore();
 
-      res.status(201).json({ payment: created });
+      res.status(201).json({ payment: enrichPayment(createdPay) });
     }
   );
 
@@ -1167,14 +915,11 @@ async function startServer(): Promise<void> {
   app.get('/api/admin/status', (_req, res) => {
     const ownerUsername = getOwnerUsername();
     const envPass = getEnvAdminPasscode();
-    const claimed = db
-      .prepare(`SELECT username FROM admin_credentials WHERE id = 1`)
-      .get() as { username: string } | undefined;
 
     res.json({
       ownerUsername,
       envConfigured: Boolean(envPass),
-      needsBootstrap: !envPass && !claimed,
+      needsBootstrap: !envPass && !store.adminCredentials,
     });
   });
 
@@ -1187,10 +932,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const existing = db
-      .prepare(`SELECT id FROM admin_credentials WHERE id = 1`)
-      .get();
-    if (existing) {
+    if (store.adminCredentials) {
       res.status(403).json({ error: 'Owner admin account has already been claimed.' });
       return;
     }
@@ -1208,10 +950,12 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const passwordHash = hashPassword(password);
-    db.prepare(
-      `INSERT INTO admin_credentials (id, username, password_hash) VALUES (1, ?, ?)`
-    ).run(ownerUsername, passwordHash);
+    store.adminCredentials = {
+      username: ownerUsername,
+      password_hash: hashPassword(password),
+      claimed_at: nowIso(),
+    };
+    saveStore();
 
     const token = signSessionToken({
       sub: 'owner-admin',
@@ -1248,13 +992,8 @@ async function startServer(): Promise<void> {
 
     if (envPass) {
       valid = constantTimeStringEqual(password, envPass);
-    } else {
-      const claimed = db
-        .prepare(`SELECT password_hash FROM admin_credentials WHERE id = 1`)
-        .get() as { password_hash: string } | undefined;
-      if (claimed) {
-        valid = verifyPassword(password, claimed.password_hash);
-      }
+    } else if (store.adminCredentials) {
+      valid = verifyPassword(password, store.adminCredentials.password_hash);
     }
 
     if (!valid) {
@@ -1284,45 +1023,20 @@ async function startServer(): Promise<void> {
 
   app.get('/api/admin/overview', requireAuth('admin'), (_req, res) => {
     expireOutdatedSubscriptions();
-    const totalArtisans = (
-      db.prepare(`SELECT COUNT(*) AS c FROM artisans`).get() as { c: number }
-    ).c;
-    const realArtisans = (
-      db.prepare(`SELECT COUNT(*) AS c FROM artisans WHERE is_demo = 0`).get() as {
-        c: number;
-      }
-    ).c;
+    const totalArtisans = store.artisans.length;
+    const realArtisans = store.artisans.filter((a) => !a.is_demo).length;
     const demoArtisans = totalArtisans - realArtisans;
-    const pendingArtisans = (
-      db
-        .prepare(`SELECT COUNT(*) AS c FROM artisans WHERE approval_status = 'pending'`)
-        .get() as { c: number }
-    ).c;
-    const activeSubscriptions = (
-      db
-        .prepare(`SELECT COUNT(*) AS c FROM subscriptions WHERE status = 'active'`)
-        .get() as { c: number }
-    ).c;
-    const pendingPayments = (
-      db
-        .prepare(`SELECT COUNT(*) AS c FROM payments WHERE payment_status = 'pending'`)
-        .get() as { c: number }
-    ).c;
-    const totalRevenueMad = (
-      db
-        .prepare(
-          `SELECT COALESCE(SUM(amount_mad), 0) AS total FROM payments WHERE payment_status = 'approved'`
-        )
-        .get() as { total: number }
-    ).total;
-    const openReports = (
-      db.prepare(`SELECT COUNT(*) AS c FROM reports WHERE status = 'open'`).get() as {
-        c: number;
-      }
-    ).c;
-    const contactMessages = db
-      .prepare(`SELECT * FROM contact_messages ORDER BY datetime(created_at) DESC LIMIT 20`)
-      .all();
+    const pendingArtisans = store.artisans.filter((a) => a.approval_status === 'pending').length;
+    const activeSubscriptions = store.subscriptions.filter((s) => s.status === 'active').length;
+    const pendingPayments = store.payments.filter((p) => p.payment_status === 'pending').length;
+    const totalRevenueMad = store.payments
+      .filter((p) => p.payment_status === 'approved')
+      .reduce((acc, p) => acc + p.amount_mad, 0);
+    const openReports = store.reports.filter((r) => r.status === 'open').length;
+    const contactMessages = store.contactMessages
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 20);
 
     res.json({
       stats: {
@@ -1341,10 +1055,10 @@ async function startServer(): Promise<void> {
 
   app.get('/api/admin/artisans', requireAuth('admin'), (_req, res) => {
     expireOutdatedSubscriptions();
-    const rows = db
-      .prepare(`${ARTISAN_BASE_SELECT} ORDER BY datetime(a.created_at) DESC`)
-      .all() as RawArtisanRow[];
-    res.json({ artisans: rows.map(mapArtisanRow) });
+    const artisans = getMappedArtisans()
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json({ artisans });
   });
 
   app.post('/api/admin/artisans', requireAuth('admin'), (req, res) => {
@@ -1359,15 +1073,11 @@ async function startServer(): Promise<void> {
     const descFr = sanitizeText(req.body?.service_description_fr, 1200);
     const approvalStatus =
       req.body?.approval_status === 'pending' ? 'pending' : 'approved';
-    const isDemo = Boolean(req.body?.is_demo) ? 1 : 0;
+    const isDemo = Boolean(req.body?.is_demo);
     const planCode = sanitizeText(req.body?.plan_code, 20).toUpperCase();
 
-    const city = db
-      .prepare(`SELECT id, region_id FROM cities WHERE id = ?`)
-      .get(cityId) as { id: number; region_id: number } | undefined;
-    const prof = db
-      .prepare(`SELECT id FROM professions WHERE id = ?`)
-      .get(professionId);
+    const city = store.cities.find((c) => c.id === cityId);
+    const prof = store.professions.find((p) => p.id === professionId);
 
     if (!fullName || !phone || !descAr || !city || !prof) {
       res.status(400).json({ error: 'All required artisan fields must be valid.' });
@@ -1375,52 +1085,58 @@ async function startServer(): Promise<void> {
     }
 
     const artisanId = crypto.randomUUID();
-    const tx = db.transaction(() => {
-      db.prepare(
-        `INSERT INTO artisans (
-          id, user_id, full_name, profession_id, region_id, city_id, neighborhood,
-          phone, whatsapp, service_description_ar, service_description_fr,
-          years_experience, photos, approval_status, is_demo
-        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
-      ).run(
-        artisanId,
-        fullName,
-        professionId,
-        city.region_id,
-        city.id,
-        neighborhood,
-        phone,
-        whatsapp || phone,
-        descAr,
-        descFr,
-        yearsExp,
-        approvalStatus,
-        isDemo
-      );
+    const now = nowIso();
 
-      if (planCode === 'BRONZE' || planCode === 'SILVER' || planCode === 'GOLD') {
-        const plan = db
-          .prepare(`SELECT id, duration_months FROM plans WHERE code = ?`)
-          .get(planCode) as { id: number; duration_months: number } | undefined;
-        if (plan) {
-          db.prepare(
-            `INSERT INTO subscriptions (id, artisan_id, plan_id, status, starts_at, expires_at)
-             VALUES (?, ?, ?, 'active', datetime('now'), datetime('now', '+' || ? || ' months'))`
-          ).run(crypto.randomUUID(), artisanId, plan.id, plan.duration_months);
-        }
+    const newArtisan: StoredArtisan = {
+      id: artisanId,
+      user_id: null,
+      full_name: fullName,
+      profession_id: professionId,
+      region_id: city.region_id,
+      city_id: city.id,
+      neighborhood,
+      phone,
+      whatsapp: whatsapp || phone,
+      service_description_ar: descAr,
+      service_description_fr: descFr,
+      years_experience: yearsExp,
+      photos: [`/api/artisan-photo/${artisanId}.svg`],
+      approval_status: approvalStatus,
+      rejection_reason: '',
+      is_demo: isDemo,
+      admin_rank_boost: 0,
+      rating_avg: 0,
+      reviews_count: 0,
+      profile_views: 0,
+      contact_clicks: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    store.artisans.push(newArtisan);
+
+    if (planCode === 'BRONZE' || planCode === 'SILVER' || planCode === 'GOLD') {
+      const plan = store.plans.find((p) => p.code === planCode);
+      if (plan) {
+        store.subscriptions.push({
+          id: crypto.randomUUID(),
+          artisan_id: artisanId,
+          plan_id: plan.id,
+          status: 'active',
+          starts_at: now,
+          expires_at: addMonthsIso(plan.duration_months),
+          created_at: now,
+          updated_at: now,
+        });
       }
-    });
-    tx();
+    }
 
-    const created = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.id = ?`)
-      .get(artisanId) as RawArtisanRow;
-    res.status(201).json({ artisan: mapArtisanRow(created) });
+    saveStore();
+    res.status(201).json({ artisan: getMappedArtisanById(artisanId) });
   });
 
   app.put('/api/admin/artisans/:id', requireAuth('admin'), (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    const existing = db.prepare(`SELECT id FROM artisans WHERE id = ?`).get(id);
+    const existing = store.artisans.find((a) => a.id === id);
     if (!existing) {
       res.status(404).json({ error: 'Artisan not found.' });
       return;
@@ -1434,74 +1150,58 @@ async function startServer(): Promise<void> {
     const whatsapp = sanitizeMoroccanPhone(req.body?.whatsapp);
     const descAr = sanitizeText(req.body?.service_description_ar, 1200);
     const descFr = sanitizeText(req.body?.service_description_fr, 1200);
-    const approvalStatus = ['pending', 'approved', 'rejected'].includes(
-      req.body?.approval_status
-    )
-      ? req.body.approval_status
+    const approvalStatus = ['pending', 'approved', 'rejected'].includes(req.body?.approval_status)
+      ? (req.body.approval_status as StoredArtisan['approval_status'])
       : 'approved';
     const rejectionReason = sanitizeText(req.body?.rejection_reason, 300);
-    const adminRankBoost = Math.max(
-      -100,
-      Math.min(100, Number(req.body?.admin_rank_boost) || 0)
-    );
-    const isDemo = Boolean(req.body?.is_demo) ? 1 : 0;
+    const adminRankBoost = Math.max(-100, Math.min(100, Number(req.body?.admin_rank_boost) || 0));
+    const isDemo = Boolean(req.body?.is_demo);
 
-    const city = db
-      .prepare(`SELECT id, region_id FROM cities WHERE id = ?`)
-      .get(cityId) as { id: number; region_id: number } | undefined;
+    const city = store.cities.find((c) => c.id === cityId);
     if (!city) {
       res.status(400).json({ error: 'Invalid city.' });
       return;
     }
 
-    db.prepare(
-      `UPDATE artisans
-       SET full_name = ?, profession_id = ?, region_id = ?, city_id = ?,
-           neighborhood = ?, phone = ?, whatsapp = ?,
-           service_description_ar = ?, service_description_fr = ?,
-           approval_status = ?, rejection_reason = ?, admin_rank_boost = ?,
-           is_demo = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      fullName,
-      professionId,
-      city.region_id,
-      city.id,
-      neighborhood,
-      phone,
-      whatsapp || phone,
-      descAr,
-      descFr,
-      approvalStatus,
-      rejectionReason,
-      adminRankBoost,
-      isDemo,
-      id
-    );
+    existing.full_name = fullName;
+    existing.profession_id = professionId;
+    existing.region_id = city.region_id;
+    existing.city_id = city.id;
+    existing.neighborhood = neighborhood;
+    existing.phone = phone;
+    existing.whatsapp = whatsapp || phone;
+    existing.service_description_ar = descAr;
+    existing.service_description_fr = descFr;
+    existing.approval_status = approvalStatus;
+    existing.rejection_reason = rejectionReason;
+    existing.admin_rank_boost = adminRankBoost;
+    existing.is_demo = isDemo;
+    existing.updated_at = nowIso();
+    saveStore();
 
-    const updated = db
-      .prepare(`${ARTISAN_BASE_SELECT} WHERE a.id = ?`)
-      .get(id) as RawArtisanRow;
-    res.json({ artisan: mapArtisanRow(updated) });
+    res.json({ artisan: getMappedArtisanById(id) });
   });
 
   app.delete('/api/admin/artisans/:id', requireAuth('admin'), (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    db.prepare(`DELETE FROM artisans WHERE id = ?`).run(id);
+    store.artisans = store.artisans.filter((a) => a.id !== id);
+    store.subscriptions = store.subscriptions.filter((s) => s.artisan_id !== id);
+    store.payments = store.payments.filter((p) => p.artisan_id !== id);
+    store.reviews = store.reviews.filter((r) => r.artisan_id !== id);
+    store.reports = store.reports.filter((r) => r.artisan_id !== id);
+    saveStore();
     res.json({ ok: true });
   });
 
   app.get('/api/admin/payments', requireAuth('admin'), (_req, res) => {
-    const payments = db
-      .prepare(
-        `SELECT pay.*, a.full_name AS artisan_name, a.phone AS artisan_phone,
-                pl.code AS plan_code, pl.name_ar AS plan_name_ar, pl.name_fr AS plan_name_fr
-         FROM payments pay
-         JOIN artisans a ON a.id = pay.artisan_id
-         JOIN plans pl ON pl.id = pay.plan_id
-         ORDER BY CASE pay.payment_status WHEN 'pending' THEN 1 ELSE 2 END, datetime(pay.created_at) DESC`
-      )
-      .all();
+    const payments = store.payments
+      .slice()
+      .sort((a, b) => {
+        if (a.payment_status === 'pending' && b.payment_status !== 'pending') return -1;
+        if (a.payment_status !== 'pending' && b.payment_status === 'pending') return 1;
+        return b.created_at.localeCompare(a.created_at);
+      })
+      .map(enrichPayment);
     res.json({ payments });
   });
 
@@ -1509,154 +1209,149 @@ async function startServer(): Promise<void> {
     const paymentId = sanitizeText(req.params.id, 64);
     const adminNote = sanitizeText(req.body?.admin_note, 300);
 
-    const payment = db
-      .prepare(
-        `SELECT pay.*, pl.duration_months
-         FROM payments pay
-         JOIN plans pl ON pl.id = pay.plan_id
-         WHERE pay.id = ?`
-      )
-      .get(paymentId) as
-      | {
-          id: string;
-          artisan_id: string;
-          subscription_id: string | null;
-          plan_id: number;
-          duration_months: number;
-          payment_status: string;
-        }
-      | undefined;
-
+    const payment = store.payments.find((p) => p.id === paymentId);
     if (!payment) {
       res.status(404).json({ error: 'Payment record not found.' });
       return;
     }
 
-    const tx = db.transaction(() => {
-      // Expire previous active subscriptions for this artisan before activating new one
-      db.prepare(
-        `UPDATE subscriptions SET status = 'expired', updated_at = datetime('now')
-         WHERE artisan_id = ? AND status = 'active'`
-      ).run(payment.artisan_id);
+    const plan = store.plans.find((p) => p.id === payment.plan_id);
+    const months = plan?.duration_months || 1;
+    const now = nowIso();
 
-      if (payment.subscription_id) {
-        db.prepare(
-          `UPDATE subscriptions
-           SET status = 'active',
-               starts_at = datetime('now'),
-               expires_at = datetime('now', '+' || ? || ' months'),
-               updated_at = datetime('now')
-           WHERE id = ?`
-        ).run(payment.duration_months, payment.subscription_id);
-      } else {
-        db.prepare(
-          `INSERT INTO subscriptions (id, artisan_id, plan_id, status, starts_at, expires_at)
-           VALUES (?, ?, ?, 'active', datetime('now'), datetime('now', '+' || ? || ' months'))`
-        ).run(
-          crypto.randomUUID(),
-          payment.artisan_id,
-          payment.plan_id,
-          payment.duration_months
-        );
+    for (const s of store.subscriptions) {
+      if (s.artisan_id === payment.artisan_id && s.status === 'active') {
+        s.status = 'expired';
+        s.updated_at = now;
       }
+    }
 
-      db.prepare(
-        `UPDATE payments
-         SET payment_status = 'approved', admin_note = ?, reviewed_at = datetime('now'), updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(adminNote, paymentId);
+    const existingSub = payment.subscription_id
+      ? store.subscriptions.find((s) => s.id === payment.subscription_id)
+      : undefined;
 
-      // Also approve artisan profile if it was pending
-      db.prepare(
-        `UPDATE artisans
-         SET approval_status = CASE WHEN approval_status = 'pending' THEN 'approved' ELSE approval_status END,
-             updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(payment.artisan_id);
-    });
-    tx();
+    if (existingSub) {
+      existingSub.status = 'active';
+      existingSub.starts_at = now;
+      existingSub.expires_at = addMonthsIso(months);
+      existingSub.updated_at = now;
+    } else {
+      store.subscriptions.push({
+        id: crypto.randomUUID(),
+        artisan_id: payment.artisan_id,
+        plan_id: payment.plan_id,
+        status: 'active',
+        starts_at: now,
+        expires_at: addMonthsIso(months),
+        created_at: now,
+        updated_at: now,
+      });
+    }
 
+    payment.payment_status = 'approved';
+    payment.admin_note = adminNote;
+    payment.reviewed_at = now;
+    payment.updated_at = now;
+
+    const artisan = store.artisans.find((a) => a.id === payment.artisan_id);
+    if (artisan && artisan.approval_status === 'pending') {
+      artisan.approval_status = 'approved';
+      artisan.updated_at = now;
+    }
+
+    saveStore();
     res.json({ ok: true });
   });
 
   app.post('/api/admin/payments/:id/reject', requireAuth('admin'), (req, res) => {
     const paymentId = sanitizeText(req.params.id, 64);
-    const adminNote = sanitizeText(req.body?.admin_note, 300) || 'Payment proof could not be verified.';
+    const adminNote =
+      sanitizeText(req.body?.admin_note, 300) || 'Payment proof could not be verified.';
 
-    const payment = db
-      .prepare(`SELECT id, subscription_id FROM payments WHERE id = ?`)
-      .get(paymentId) as { id: string; subscription_id: string | null } | undefined;
-
+    const payment = store.payments.find((p) => p.id === paymentId);
     if (!payment) {
       res.status(404).json({ error: 'Payment record not found.' });
       return;
     }
 
-    const tx = db.transaction(() => {
-      db.prepare(
-        `UPDATE payments
-         SET payment_status = 'rejected', admin_note = ?, reviewed_at = datetime('now'), updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(adminNote, paymentId);
+    const now = nowIso();
+    payment.payment_status = 'rejected';
+    payment.admin_note = adminNote;
+    payment.reviewed_at = now;
+    payment.updated_at = now;
 
-      if (payment.subscription_id) {
-        db.prepare(
-          `UPDATE subscriptions SET status = 'suspended', updated_at = datetime('now')
-           WHERE id = ? AND status = 'pending'`
-        ).run(payment.subscription_id);
+    if (payment.subscription_id) {
+      const sub = store.subscriptions.find((s) => s.id === payment.subscription_id);
+      if (sub && sub.status === 'pending') {
+        sub.status = 'suspended';
+        sub.updated_at = now;
       }
-    });
-    tx();
+    }
 
+    saveStore();
     res.json({ ok: true });
   });
 
   app.post('/api/admin/subscriptions/:artisanId', requireAuth('admin'), (req, res) => {
     const artisanId = sanitizeText(req.params.artisanId, 64);
     const planCode = sanitizeText(req.body?.plan_code, 20).toUpperCase();
-    const action = sanitizeText(req.body?.action, 20); // 'activate' | 'suspend'
+    const action = sanitizeText(req.body?.action, 20);
+    const now = nowIso();
 
     if (action === 'suspend') {
-      db.prepare(
-        `UPDATE subscriptions SET status = 'suspended', updated_at = datetime('now')
-         WHERE artisan_id = ? AND status IN ('active', 'pending')`
-      ).run(artisanId);
+      for (const s of store.subscriptions) {
+        if (s.artisan_id === artisanId && (s.status === 'active' || s.status === 'pending')) {
+          s.status = 'suspended';
+          s.updated_at = now;
+        }
+      }
+      saveStore();
       res.json({ ok: true });
       return;
     }
 
-    const plan = db
-      .prepare(`SELECT id, duration_months FROM plans WHERE code = ?`)
-      .get(planCode) as { id: number; duration_months: number } | undefined;
+    const plan = store.plans.find((p) => p.code === planCode);
     if (!plan) {
       res.status(400).json({ error: 'Invalid plan code.' });
       return;
     }
 
-    const tx = db.transaction(() => {
-      db.prepare(
-        `UPDATE subscriptions SET status = 'expired', updated_at = datetime('now')
-         WHERE artisan_id = ? AND status = 'active'`
-      ).run(artisanId);
-      db.prepare(
-        `INSERT INTO subscriptions (id, artisan_id, plan_id, status, starts_at, expires_at)
-         VALUES (?, ?, ?, 'active', datetime('now'), datetime('now', '+' || ? || ' months'))`
-      ).run(crypto.randomUUID(), artisanId, plan.id, plan.duration_months);
-    });
-    tx();
+    for (const s of store.subscriptions) {
+      if (s.artisan_id === artisanId && s.status === 'active') {
+        s.status = 'expired';
+        s.updated_at = now;
+      }
+    }
 
+    store.subscriptions.push({
+      id: crypto.randomUUID(),
+      artisan_id: artisanId,
+      plan_id: plan.id,
+      status: 'active',
+      starts_at: now,
+      expires_at: addMonthsIso(plan.duration_months),
+      created_at: now,
+      updated_at: now,
+    });
+
+    saveStore();
     res.json({ ok: true });
   });
 
   // Professions CRUD
   app.get('/api/admin/professions', requireAuth('admin'), (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT p.*, (SELECT COUNT(*) FROM artisans a WHERE a.profession_id = p.id) AS artisan_count
-         FROM professions p ORDER BY p.display_order ASC, p.id ASC`
-      )
-      .all();
-    res.json({ professions: rows });
+    const counts = new Map<number, number>();
+    for (const a of store.artisans) {
+      counts.set(a.profession_id, (counts.get(a.profession_id) || 0) + 1);
+    }
+    const professions = store.professions
+      .slice()
+      .sort((a, b) => a.display_order - b.display_order || a.id - b.id)
+      .map((p) => ({
+        ...p,
+        artisan_count: counts.get(p.id) || 0,
+      }));
+    res.json({ professions });
   });
 
   app.post('/api/admin/professions', requireAuth('admin'), (req, res) => {
@@ -1675,71 +1370,79 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const info = db
-      .prepare(
-        `INSERT INTO professions (slug, name_ar, name_fr, description_ar, description_fr, icon_key, display_order)
-         VALUES (?, ?, ?, ?, ?, ?, 50)`
-      )
-      .run(slug, nameAr, nameFr, descAr, descFr, iconKey);
+    const created = {
+      id: store.nextProfessionId++,
+      slug,
+      name_ar: nameAr,
+      name_fr: nameFr,
+      description_ar: descAr,
+      description_fr: descFr,
+      icon_key: iconKey,
+      display_order: 50,
+      is_active: true,
+    };
+    store.professions.push(created);
+    saveStore();
 
-    const created = db
-      .prepare(`SELECT * FROM professions WHERE id = ?`)
-      .get(info.lastInsertRowid);
     res.status(201).json({ profession: created });
   });
 
   app.put('/api/admin/professions/:id', requireAuth('admin'), (req, res) => {
     const id = Number(req.params.id);
-    const nameAr = sanitizeText(req.body?.name_ar, 80);
-    const nameFr = sanitizeText(req.body?.name_fr, 80);
-    const descAr = sanitizeText(req.body?.description_ar, 300);
-    const descFr = sanitizeText(req.body?.description_fr, 300);
-    const isActive = req.body?.is_active === false ? 0 : 1;
+    const prof = store.professions.find((p) => p.id === id);
+    if (!prof) {
+      res.status(404).json({ error: 'Profession not found.' });
+      return;
+    }
 
-    db.prepare(
-      `UPDATE professions
-       SET name_ar = ?, name_fr = ?, description_ar = ?, description_fr = ?, is_active = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(nameAr, nameFr, descAr, descFr, isActive, id);
+    prof.name_ar = sanitizeText(req.body?.name_ar, 80) || prof.name_ar;
+    prof.name_fr = sanitizeText(req.body?.name_fr, 80) || prof.name_fr;
+    prof.description_ar = sanitizeText(req.body?.description_ar, 300);
+    prof.description_fr = sanitizeText(req.body?.description_fr, 300);
+    prof.is_active = req.body?.is_active === false ? false : true;
+    saveStore();
 
-    const updated = db.prepare(`SELECT * FROM professions WHERE id = ?`).get(id);
-    res.json({ profession: updated });
+    res.json({ profession: prof });
   });
 
   app.delete('/api/admin/professions/:id', requireAuth('admin'), (req, res) => {
     const id = Number(req.params.id);
-    const inUse = (
-      db.prepare(`SELECT COUNT(*) AS c FROM artisans WHERE profession_id = ?`).get(id) as {
-        c: number;
-      }
-    ).c;
-    if (inUse > 0) {
+    const inUse = store.artisans.some((a) => a.profession_id === id);
+    if (inUse) {
       res.status(400).json({
         error: 'Cannot delete a profession assigned to existing artisans. Disable it instead.',
       });
       return;
     }
-    db.prepare(`DELETE FROM professions WHERE id = ?`).run(id);
+    store.professions = store.professions.filter((p) => p.id !== id);
+    saveStore();
     res.json({ ok: true });
   });
 
   // Cities CRUD
   app.get('/api/admin/cities', requireAuth('admin'), (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT c.*, r.name_ar AS region_name_ar, r.name_fr AS region_name_fr
-         FROM cities c JOIN regions r ON r.id = c.region_id
-         ORDER BY r.display_order ASC, c.name_ar ASC`
-      )
-      .all();
-    res.json({ cities: rows });
+    const regionMap = new Map(store.regions.map((r) => [r.id, r]));
+    const cities = store.cities
+      .map((c) => {
+        const reg = regionMap.get(c.region_id);
+        return {
+          ...c,
+          region_name_ar: reg?.name_ar || '',
+          region_name_fr: reg?.name_fr || '',
+          _regOrder: reg?.display_order || 999,
+        };
+      })
+      .sort((a, b) => a._regOrder - b._regOrder || a.name_ar.localeCompare(b.name_ar, 'ar'))
+      .map(({ _regOrder: _unused, ...c }) => c);
+
+    res.json({ cities });
   });
 
   app.post('/api/admin/cities', requireAuth('admin'), (req, res) => {
     const regionId = Number(req.body?.region_id);
     const nameAr = sanitizeText(req.body?.name_ar, 80);
     const nameFr = sanitizeText(req.body?.name_fr, 80);
-    const isFeatured = Boolean(req.body?.is_featured) ? 1 : 0;
+    const isFeatured = Boolean(req.body?.is_featured);
     const slug =
       sanitizeText(req.body?.slug || nameFr, 60)
         .toLowerCase()
@@ -1750,112 +1453,119 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const info = db
-      .prepare(
-        `INSERT INTO cities (region_id, slug, name_ar, name_fr, is_featured, is_active)
-         VALUES (?, ?, ?, ?, ?, 1)`
-      )
-      .run(regionId, `${slug}-${Date.now().toString(36).slice(-3)}`, nameAr, nameFr, isFeatured);
+    const created = {
+      id: store.nextCityId++,
+      region_id: regionId,
+      slug: `${slug}-${Date.now().toString(36).slice(-3)}`,
+      name_ar: nameAr,
+      name_fr: nameFr,
+      is_featured: isFeatured,
+      is_active: true,
+    };
+    store.cities.push(created);
+    saveStore();
 
-    const created = db.prepare(`SELECT * FROM cities WHERE id = ?`).get(info.lastInsertRowid);
     res.status(201).json({ city: created });
   });
 
   app.put('/api/admin/cities/:id', requireAuth('admin'), (req, res) => {
     const id = Number(req.params.id);
-    const regionId = Number(req.body?.region_id);
-    const nameAr = sanitizeText(req.body?.name_ar, 80);
-    const nameFr = sanitizeText(req.body?.name_fr, 80);
-    const isFeatured = Boolean(req.body?.is_featured) ? 1 : 0;
-    const isActive = req.body?.is_active === false ? 0 : 1;
+    const city = store.cities.find((c) => c.id === id);
+    if (!city) {
+      res.status(404).json({ error: 'City not found.' });
+      return;
+    }
 
-    db.prepare(
-      `UPDATE cities SET region_id = ?, name_ar = ?, name_fr = ?, is_featured = ?, is_active = ? WHERE id = ?`
-    ).run(regionId, nameAr, nameFr, isFeatured, isActive, id);
+    city.region_id = Number(req.body?.region_id) || city.region_id;
+    city.name_ar = sanitizeText(req.body?.name_ar, 80) || city.name_ar;
+    city.name_fr = sanitizeText(req.body?.name_fr, 80) || city.name_fr;
+    city.is_featured = Boolean(req.body?.is_featured);
+    city.is_active = req.body?.is_active === false ? false : true;
+    saveStore();
 
-    const updated = db.prepare(`SELECT * FROM cities WHERE id = ?`).get(id);
-    res.json({ city: updated });
+    res.json({ city });
   });
 
   app.delete('/api/admin/cities/:id', requireAuth('admin'), (req, res) => {
     const id = Number(req.params.id);
-    const inUse = (
-      db.prepare(`SELECT COUNT(*) AS c FROM artisans WHERE city_id = ?`).get(id) as {
-        c: number;
-      }
-    ).c;
-    if (inUse > 0) {
+    const inUse = store.artisans.some((a) => a.city_id === id);
+    if (inUse) {
       res.status(400).json({
         error: 'Cannot delete a city assigned to existing artisans. Disable it instead.',
       });
       return;
     }
-    db.prepare(`DELETE FROM cities WHERE id = ?`).run(id);
+    store.cities = store.cities.filter((c) => c.id !== id);
+    saveStore();
     res.json({ ok: true });
   });
 
   // Reviews & Reports Moderation
   app.get('/api/admin/reviews', requireAuth('admin'), (_req, res) => {
-    const reviews = db
-      .prepare(
-        `SELECT rev.*, a.full_name AS artisan_name
-         FROM reviews rev JOIN artisans a ON a.id = rev.artisan_id
-         ORDER BY datetime(rev.created_at) DESC`
-      )
-      .all();
+    const artisanMap = new Map(store.artisans.map((a) => [a.id, a.full_name]));
+    const reviews = store.reviews
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((rev) => ({
+        ...rev,
+        artisan_name: artisanMap.get(rev.artisan_id) || '',
+      }));
     res.json({ reviews });
   });
 
   app.patch('/api/admin/reviews/:id', requireAuth('admin'), (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    const isVisible = req.body?.is_visible ? 1 : 0;
-    const rev = db.prepare(`SELECT artisan_id FROM reviews WHERE id = ?`).get(id) as
-      | { artisan_id: string }
-      | undefined;
+    const rev = store.reviews.find((r) => r.id === id);
     if (!rev) {
       res.status(404).json({ error: 'Review not found.' });
       return;
     }
-    db.prepare(`UPDATE reviews SET is_visible = ? WHERE id = ?`).run(isVisible, id);
+    rev.is_visible = Boolean(req.body?.is_visible);
     recalculateArtisanRating(rev.artisan_id);
+    saveStore();
     res.json({ ok: true });
   });
 
   app.delete('/api/admin/reviews/:id', requireAuth('admin'), (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    const rev = db.prepare(`SELECT artisan_id FROM reviews WHERE id = ?`).get(id) as
-      | { artisan_id: string }
-      | undefined;
+    const rev = store.reviews.find((r) => r.id === id);
     if (!rev) {
       res.status(404).json({ error: 'Review not found.' });
       return;
     }
-    db.prepare(`DELETE FROM reviews WHERE id = ?`).run(id);
+    store.reviews = store.reviews.filter((r) => r.id !== id);
     recalculateArtisanRating(rev.artisan_id);
+    saveStore();
     res.json({ ok: true });
   });
 
   app.get('/api/admin/reports', requireAuth('admin'), (_req, res) => {
-    const reports = db
-      .prepare(
-        `SELECT rep.*, a.full_name AS artisan_name
-         FROM reports rep JOIN artisans a ON a.id = rep.artisan_id
-         ORDER BY CASE rep.status WHEN 'open' THEN 1 ELSE 2 END, datetime(rep.created_at) DESC`
-      )
-      .all();
+    const artisanMap = new Map(store.artisans.map((a) => [a.id, a.full_name]));
+    const reports = store.reports
+      .slice()
+      .sort((a, b) => {
+        if (a.status === 'open' && b.status !== 'open') return -1;
+        if (a.status !== 'open' && b.status === 'open') return 1;
+        return b.created_at.localeCompare(a.created_at);
+      })
+      .map((rep) => ({
+        ...rep,
+        artisan_name: artisanMap.get(rep.artisan_id) || '',
+      }));
     res.json({ reports });
   });
 
   app.patch('/api/admin/reports/:id', requireAuth('admin'), (req, res) => {
     const id = sanitizeText(req.params.id, 64);
-    const status = ['open', 'resolved', 'dismissed'].includes(req.body?.status)
-      ? req.body.status
-      : 'resolved';
-    const adminNote = sanitizeText(req.body?.admin_note, 300);
-
-    db.prepare(
-      `UPDATE reports SET status = ?, admin_note = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(status, adminNote, id);
+    const rep = store.reports.find((r) => r.id === id);
+    if (rep) {
+      rep.status = ['open', 'resolved', 'dismissed'].includes(req.body?.status)
+        ? req.body.status
+        : 'resolved';
+      rep.admin_note = sanitizeText(req.body?.admin_note, 300);
+      rep.updated_at = nowIso();
+      saveStore();
+    }
     res.json({ ok: true });
   });
 
@@ -1893,28 +1603,18 @@ async function startServer(): Promise<void> {
       support_email: sanitizeText(req.body?.support_email, 100) || current.support_email,
     };
 
-    db.prepare(
-      `INSERT INTO admin_settings (setting_key, setting_value, updated_at)
-       VALUES ('homepage', ?, datetime('now'))
-       ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
-    ).run(JSON.stringify(next));
-
+    store.settings = next;
+    saveStore();
     res.json({ settings: next });
   });
 
   app.get('/api/admin/export/:type', requireAuth('admin'), (req, res) => {
     const type = req.params.type;
     if (type === 'payments') {
-      const rows = db
-        .prepare(
-          `SELECT pay.id, a.full_name AS artisan_name, pl.code AS plan_code, pay.amount_mad,
-                  pay.payment_method, pay.reference_code, pay.payment_status, pay.created_at
-           FROM payments pay
-           JOIN artisans a ON a.id = pay.artisan_id
-           JOIN plans pl ON pl.id = pay.plan_id
-           ORDER BY datetime(pay.created_at) DESC`
-        )
-        .all() as Array<Record<string, unknown>>;
+      const rows = store.payments
+        .slice()
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .map(enrichPayment);
 
       const headers = ['ID', 'Artisan', 'Plan', 'Amount_MAD', 'Method', 'Reference', 'Status', 'Created_At'];
       const lines = [
@@ -1938,10 +1638,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const rows = db
-      .prepare(`${ARTISAN_BASE_SELECT} ORDER BY datetime(a.created_at) DESC`)
-      .all() as RawArtisanRow[];
-    const mapped = rows.map(mapArtisanRow);
+    const mapped = getMappedArtisans()
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
     const headers = [
       'ID',
       'Full_Name',
