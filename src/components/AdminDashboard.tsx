@@ -17,7 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiFetch, readFileAsDataUrl } from '../lib/api';
+import { apiExportCsv, apiFetch, readFileAsDataUrl } from '../lib/api';
 import type {
   Artisan,
   AuthSession,
@@ -424,11 +424,7 @@ export function AdminDashboard({
   const handleExportCsv = async (type: 'artisans' | 'payments') => {
     if (!session) return;
     try {
-      const res = await fetch(`/api/admin/export/${type}`, {
-        headers: { Authorization: `Bearer ${session.token}` },
-      });
-      if (!res.ok) throw new Error('Export failed');
-      const blob = await res.blob();
+      const blob = await apiExportCsv(type, session.token);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
